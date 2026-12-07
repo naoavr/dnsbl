@@ -3,10 +3,17 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v2.9 — verificação dos servidores DNS da zona.
+ * DNSBL v2.10 — verificação dos servidores DNS da zona.
  * Consulta cada servidor de nomes diretamente (UDP 53), sem passar por
  * resolvers, e compara a versão publicada com a última gerada.
+ * Para não dar falsos alarmes: cada consulta tem 3 tentativas; se o nome do servidor não resolver,
+ * usa o IP da verificação anterior; e uma falha só passa a «Sem serviço» (Histórico e alerta)
+ * à 3.ª verificação seguida. Antes disso fica «Instável».
  */
+
+const DNS_TENTATIVAS      = 3;    // tentativas por consulta
+const DNS_TENTATIVA_PRAZO = 1.5;  // segundos por tentativa
+const DNS_FALHAS_ALERTA   = 3;    // verificações seguidas com falha até contar como «Sem serviço»
 
 const DNS_TYPE_A   = 1;
 const DNS_TYPE_TXT = 16;
@@ -126,9 +133,28 @@ function dns_query(string $server, string $name, int $type, float $timeout = 2.0
     return $out;
 }
 
-/** Verifica todos os servidores de nomes definidos e devolve o resultado. */
-function dns_health_check(): array
+/** dns_query() com várias tentativas (um pacote UDP perdido não é uma falha do servidor). */
+function dns_query_tentativas(string $server, string $name, int $type): array
 {
+    $r = [];
+    for ($i = 0; $i < DNS_TENTATIVAS; $i++) {
+        $r = dns_query($server, $name, $type, DNS_TENTATIVA_PRAZO);
+        if ($r['ok']) {
+            break;
+        }
+    }
+    return $r;
+}
+
+/** Verifica todos os servidores de nomes definidos e devolve o resultado ($prev: verificação anterior). */
+function dns_health_check(?array $prev = null): array
+{
+    $ipAntes = [];
+    foreach ($prev['servers'] ?? [] as $s) {
+        if (!empty($s['ip'])) {
+            $ipAntes[$s['host']] = $s['ip'];
+        }
+    }
     settings_all(true);
     $zone    = setting('zone');
     $built   = (int)setting('zone_built_seq', '0');
@@ -139,18 +165,28 @@ function dns_health_check(): array
     $servers = [];
     foreach ($hosts as $host) {
         $ips = @gethostbynamel($host) ?: [];
+        if (!$ips) {
+            usleep(500000);
+            $ips = @gethostbynamel($host) ?: [];
+        }
+        $nota = '';
+        if (!$ips && isset($ipAntes[$host])) {
+            // O resolver deste servidor falhou agora: verifica o IP da última verificação
+            $ips  = [$ipAntes[$host]];
+            $nota = " (o nome não resolveu agora neste servidor; foi usado o IP anterior {$ipAntes[$host]})";
+        }
         $srv = ['host' => $host, 'ip' => $ips[0] ?? '', 'status' => 'erro', 'version' => null, 'detail' => ''];
 
         if (!$ips) {
-            $srv['detail'] = 'O nome não resolve para nenhum IP.';
+            $srv['detail'] = "O nome {$host} não resolve para nenhum IP, a partir do servidor da plataforma (pode ser uma falha do DNS local, ou o nome não existe).";
         } else {
-            $a = dns_query($srv['ip'], '2.0.0.127.' . $zone, DNS_TYPE_A);
+            $a = dns_query_tentativas($srv['ip'], '2.0.0.127.' . $zone, DNS_TYPE_A);
             if (!$a['ok']) {
-                $srv['detail'] = 'Não responde: ' . $a['error'] . '.';
+                $srv['detail'] = "Não responde em {$srv['ip']} (UDP 53, " . DNS_TENTATIVAS . ' tentativas): ' . $a['error'] . '.';
             } elseif ($a['rcode'] !== 0 || !in_array('127.0.0.2', $a['a'], true)) {
-                $srv['detail'] = "Responde, mas não serve a zona {$zone} (a entrada de teste 127.0.0.2 não existe).";
+                $srv['detail'] = "Responde, mas não serve a zona {$zone} (a entrada de teste 127.0.0.2 não existe" . ($a['rcode'] > 0 ? ", código DNS {$a['rcode']}" : '') . ').';
             } else {
-                $t = dns_query($srv['ip'], '3.0.0.127.' . $zone, DNS_TYPE_TXT);
+                $t = dns_query_tentativas($srv['ip'], '3.0.0.127.' . $zone, DNS_TYPE_TXT);
                 $version = null;
                 foreach ($t['txt'] as $txt) {
                     if (preg_match('/versao (\d+)/', $txt, $m)) {
@@ -173,6 +209,7 @@ function dns_health_check(): array
                 }
             }
         }
+        $srv['detail'] .= $nota;
         $servers[] = $srv;
     }
 
@@ -184,11 +221,26 @@ function dns_health_run(): array
 {
     $prev = dns_health_get();
     $prevStatus = [];
+    $prevFalhas = [];
     foreach ($prev['servers'] ?? [] as $s) {
         $prevStatus[$s['host']] = $s['status'];
+        $prevFalhas[$s['host']] = (int)($s['falhas'] ?? 0);
     }
 
-    $res = dns_health_check();
+    $res = dns_health_check($prev);
+    foreach ($res['servers'] as &$s) {
+        // Falha (sem resposta, nome que não resolve, …): só conta à 3.ª verificação seguida
+        if ($s['status'] === 'erro') {
+            $s['falhas'] = ($prevFalhas[$s['host']] ?? 0) + 1;
+            if ($s['falhas'] < DNS_FALHAS_ALERTA && ($prevStatus[$s['host']] ?? '') !== 'erro') {
+                $s['status'] = 'instavel';
+                $s['detail'] = "Falhou {$s['falhas']} de " . DNS_FALHAS_ALERTA . ' verificações seguidas: ' . $s['detail'];
+            }
+        } else {
+            $s['falhas'] = 0;
+        }
+    }
+    unset($s);
     foreach ($res['servers'] as $s) {
         $was    = $prevStatus[$s['host']] ?? null;
         $isBad  = dns_status_is_problem($s['status']);
@@ -227,6 +279,7 @@ function dns_status_badge(string $status): string
     $map = [
         'ok'            => ['ok', 'Atualizado'],
         'propagar'      => ['neutral', 'A propagar'],
+        'instavel'      => ['warn', 'Instável'],
         'desatualizado' => ['warn', 'Desatualizado'],
         'sem_versao'    => ['warn', 'Sem versão'],
         'erro'          => ['danger', 'Sem serviço'],

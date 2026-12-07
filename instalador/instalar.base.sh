@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install.sh — instalador do servidor DNSBL (v2.17)
+# install.sh — instalador do servidor DNSBL (v2.18)
 # Instala TUDO numa só VM/container: o site de gestão (backoffice) e o
 # servidor DNS da lista (rbldnsd), ambos no mesmo nome, ex.: dnsbl.3rhost.pt
 #
@@ -28,7 +28,7 @@
 # =============================================================================
 set -u
 
-VERSAO="2.17"
+VERSAO="2.18"
 DOMINIO=""
 NS_NOME=""
 IP_PUBLICO=""
@@ -142,6 +142,8 @@ DOMINIO="${DOMINIO,,}"
 PAI="${DOMINIO#*.}"
 SUG_NS="${NS_NOME:-ns-bl1.${PAI}}"; NS_NOME=""
 perguntar NS_NOME "Nome do servidor de nomes (criado na zona ${PAI})" "$SUG_NS"
+NS_NOME="${NS_NOME,,}"
+[[ "$NS_NOME" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || erro "Nome inválido: $NS_NOME"
 SUG_ESC="${IP_ESCUTA:-$IP_DETETADO}"; IP_ESCUTA=""
 perguntar IP_ESCUTA "IP local onde o DNS vai escutar" "$SUG_ESC"
 SUG_PUB="${IP_PUBLICO:-$IP_ESCUTA}"; IP_PUBLICO=""
@@ -253,13 +255,18 @@ ok "rbldnsd em $RBLDNSD"
 # ---------- plataforma ----------
 passo "A instalar a plataforma DNSBL"
 mkdir -p "$DIR_SITE"
+chown -h "$PHP_USER":"$PHP_USER" "$DIR_SITE"
+# O código e data/ pertencem ao utilizador do PHP: tudo o que se escreve lá dentro é feito com esse
+# utilizador, para que uma ligação simbólica posta lá nunca leve o root a escrever noutro sítio (v2.18).
+como_php() { runuser -u "$PHP_USER" -- "$@"; }
 TMPZ="$(mktemp)"; TMPD="$(mktemp -d)"
 sed -n '/^__PACOTE_DNSBL__$/,$p' "$0" | tail -n +2 | base64 -d > "$TMPZ" 2>/dev/null
 unzip -q -o "$TMPZ" -d "$TMPD" || erro "O pacote incluído no script está danificado."
 versao_de() { grep -o "define('APP_VERSION', '[^']*')" "$1/app/bootstrap.php" 2>/dev/null | sed "s/.*, '\(.*\)')/\1/"; }
 V_NOVA="$(versao_de "$TMPD")"
+chown -R "$PHP_USER":"$PHP_USER" "$TMPD"; chmod 755 "$TMPD"
 if [ ! -f "$DIR_SITE/index.php" ]; then
-    cp -a "$TMPD"/. "$DIR_SITE"/
+    como_php cp -a --remove-destination "$TMPD"/. "$DIR_SITE"/ || erro "Não foi possível copiar a plataforma para $DIR_SITE."
     ok "Plataforma v${V_NOVA} instalada em $DIR_SITE"
 else
     V_ATUAL="$(versao_de "$DIR_SITE")"
@@ -269,22 +276,39 @@ else
         # Nunca substituir a configuração nem os dados
         rm -f "$TMPD/config/config.php"
         find "$TMPD/data" -mindepth 1 ! -name '.htaccess' ! -name 'acesso-teste.txt' -exec rm -rf {} + 2>/dev/null
-        cp -a "$TMPD"/. "$DIR_SITE"/
+        como_php cp -a --remove-destination "$TMPD"/. "$DIR_SITE"/ || erro "A cópia da plataforma nova falhou (disco cheio?). A cópia de segurança do código está em Atualizações: ${COPIA:-não criada}."
+        [ "$(versao_de "$DIR_SITE")" = "$V_NOVA" ] || erro "A atualização do código ficou incompleta (a versão instalada não é a v${V_NOVA})."
         ok "Plataforma atualizada de v${V_ATUAL} para v${V_NOVA} (cópia: ${COPIA:-não criada}); dados e configuração mantidos"
     else
         ok "Plataforma v${V_ATUAL} já instalada — código e dados mantidos"
     fi
 fi
 rm -rf "$TMPZ" "$TMPD"
-if [ ! -f "$DIR_SITE/config/config.php" ]; then
-    cp "$DIR_SITE/config/config.exemplo.php" "$DIR_SITE/config/config.php"
+if [ ! -e "$DIR_SITE/config/config.php" ] && [ ! -L "$DIR_SITE/config/config.php" ]; then
+    como_php cp "$DIR_SITE/config/config.exemplo.php" "$DIR_SITE/config/config.php"
     # O HTTPS é gerido pelo nginx (agente SSL), não pela aplicação
-    sed -i "s/'force_https'  => true,/'force_https'  => false,/" "$DIR_SITE/config/config.php"
+    como_php sed -i "s/'force_https'  => true,/'force_https'  => false,/" "$DIR_SITE/config/config.php"
 fi
-mkdir -p "$DIR_SITE/data" "$DIR_DNS"
-chown -R "$PHP_USER":"$PHP_USER" "$DIR_SITE"
-chown "$PHP_USER":"$PHP_USER" "$DIR_DNS"
+[ -L "$DIR_SITE/config/config.php" ] && aviso "config/config.php é uma ligação simbólica (não foi alterada): confirme se é intencional."
+como_php mkdir -p "$DIR_SITE/data"
+chown -R -h "$PHP_USER":"$PHP_USER" "$DIR_SITE"
+# Pasta do DNS (v2.18): é do root; só a subpasta zona/ (onde a plataforma escreve a lista) é do
+# utilizador do PHP. O endereço do site (geral.zone) e o registo de consultas ficam fora do alcance dele.
+mkdir -p "$DIR_DNS"
+chown -h root:root "$DIR_DNS"
 chmod 755 "$DIR_DNS"
+for f in geral.zone consultas.log dnsbl.zone zona; do
+    # Restos de versões anteriores (a pasta era do utilizador do PHP): ligações simbólicas são apagadas,
+    # nunca seguidas; o dnsbl.zone antigo passa para zona/
+    [ -L "$DIR_DNS/$f" ] && rm -f "$DIR_DNS/$f"
+done
+mkdir -p "$DIR_DNS/zona"
+chown -h "$PHP_USER":"$PHP_USER" "$DIR_DNS/zona"
+chmod 755 "$DIR_DNS/zona"
+if [ -f "$DIR_DNS/dnsbl.zone" ] && [ ! -e "$DIR_DNS/zona/dnsbl.zone" ]; then
+    como_php cp "$DIR_DNS/dnsbl.zone" "$DIR_DNS/zona/dnsbl.zone" 2>/dev/null
+fi
+rm -f "$DIR_DNS/dnsbl.zone"
 
 # Estado da instalação (lido pelo agente SSL e pelas reinstalações)
 cat > "$ESTADO" << EOF
@@ -312,13 +336,20 @@ chmod 644 "$DIR_DNS/geral.zone"
 passo "A configurar a plataforma"
 SAIDA="$(printf '%s' "$SENHA" | runuser -u "$PHP_USER" -- env \
     DNSBL_DOMINIO="$DOMINIO" DNSBL_NS="$NS_NOME" DNSBL_SOA="hostmaster.${PAI}" \
-    DNSBL_FICHEIRO="${DIR_DNS}/dnsbl.zone" DNSBL_ADMIN="$ADMIN" DNSBL_PROTEGER="$IP_PUBLICO" \
+    DNSBL_FICHEIRO="${DIR_DNS}/zona/dnsbl.zone" DNSBL_CONSULTAS="${DIR_DNS}/consultas.log" \
+    DNSBL_ADMIN="$ADMIN" DNSBL_PROTEGER="$IP_PUBLICO" DNSBL_SITE="$DIR_SITE" \
     php -r '
-require "/var/www/dnsbl/app/bootstrap.php";
+require getenv("DNSBL_SITE") . "/app/bootstrap.php";
 $db = db();
-$set = ["zone" => getenv("DNSBL_DOMINIO"), "ns_hosts" => getenv("DNSBL_NS"),
-        "soa_email" => getenv("DNSBL_SOA"), "zone_file" => getenv("DNSBL_FICHEIRO")];
+// Geridos pelo instalador: nome da zona, ficheiro da zona e registo de consultas
+$set = ["zone" => getenv("DNSBL_DOMINIO"), "zone_file" => getenv("DNSBL_FICHEIRO"), "consultas_log" => getenv("DNSBL_CONSULTAS")];
 foreach ($set as $k => $v) { if (setting($k) !== $v) { setting_set($k, $v); } }
+// Servidores de nomes e email do SOA (v2.18): uma reinstalação mantém os das Definições;
+// o servidor de nomes do instalador só é acrescentado se ainda não estiver na lista
+$novo = getenv("DNSBL_NS");
+$ns = array_values(array_filter(array_map("trim", preg_split("/\\R/", setting("ns_hosts")))));
+if (!in_array($novo, $ns, true)) { array_unshift($ns, $novo); setting_set("ns_hosts", implode("\n", $ns)); }
+if (setting("soa_email") === "") { setting_set("soa_email", getenv("DNSBL_SOA")); }
 $pass = stream_get_contents(STDIN);
 $user = getenv("DNSBL_ADMIN");
 if ($pass !== "-" && $pass !== "") {
@@ -380,6 +411,7 @@ Description=DNSBL - agente SSL (processa um pedido do backoffice)
 
 [Service]
 Type=oneshot
+TimeoutStartSec=15min
 ExecStart=${PHP_BIN} ${AGENTE}
 EOF
 cat > /etc/systemd/system/dnsbl-ssl-estado.service << EOF
@@ -389,6 +421,7 @@ Description=DNSBL - atualiza o estado do certificado SSL
 
 [Service]
 Type=oneshot
+TimeoutStartSec=2min
 ExecStart=${PHP_BIN} ${AGENTE} --estado
 EOF
 cat > /etc/systemd/system/dnsbl-ssl-estado.timer << EOF
@@ -403,9 +436,9 @@ OnUnitActiveSec=6h
 [Install]
 WantedBy=timers.target
 EOF
-mkdir -p "$DIR_SITE/data/ssl"
-chown "$PHP_USER":"$PHP_USER" "$DIR_SITE/data/ssl"
-chmod 750 "$DIR_SITE/data/ssl"
+[ -L "$DIR_SITE/data/ssl" ] && rm -f "$DIR_SITE/data/ssl"
+como_php mkdir -p "$DIR_SITE/data/ssl"
+como_php chmod 750 "$DIR_SITE/data/ssl"
 systemctl daemon-reload
 systemctl enable --now dnsbl-ssl.path dnsbl-ssl-estado.timer >/dev/null 2>&1 || erro "Não foi possível ativar o agente SSL."
 ok "Agente em $AGENTE, acionado pelos pedidos do backoffice"
@@ -451,7 +484,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${RBLDNSD} -n -r ${DIR_DNS} -u rbldnsd -b ${IP_ESCUTA}/53 -c 60 -t 300 -l +consultas.log ${DOMINIO}:ip4set:dnsbl.zone ${DOMINIO}:generic:geral.zone
+ExecStart=${RBLDNSD} -n -r ${DIR_DNS} -u rbldnsd -b ${IP_ESCUTA}/53 -c 60 -t 300 -l +consultas.log ${DOMINIO}:ip4set:zona/dnsbl.zone ${DOMINIO}:generic:geral.zone
 Restart=on-failure
 RestartSec=5
 
@@ -459,8 +492,9 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 # Registo de consultas (lido pelo backoffice para a página Utilização)
+[ -L "$DIR_DNS/consultas.log" ] && rm -f "$DIR_DNS/consultas.log"
 touch "$DIR_DNS/consultas.log"
-chown rbldnsd: "$DIR_DNS/consultas.log"
+chown -h rbldnsd: "$DIR_DNS/consultas.log"
 chmod 644 "$DIR_DNS/consultas.log"
 cat > /etc/logrotate.d/dnsbl << EOF
 # Gerado por instalar-dnsbl-v${VERSAO}.sh — o backoffice lê o registo de minuto a minuto

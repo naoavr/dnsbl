@@ -64,12 +64,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } elseif ((int)$u['active'] === 1 && $ativos() <= 1) {
                 flash('error', 'Tem de ficar pelo menos um utilizador ativo.');
             } else {
-                $db->prepare('UPDATE users SET active = 0 WHERE id = ?')->execute([$id]);
+                $db->prepare('UPDATE users SET active = 0, session_ver = session_ver + 1 WHERE id = ?')->execute([$id]);
                 log_history('utilizador_desativado', $u['username'], 'Por ' . $eu['username']);
                 flash('success', "«{$u['username']}» foi desativado; as sessões abertas terminam no próximo pedido.");
             }
         } elseif ($acao === 'ativar') {
-            $db->prepare('UPDATE users SET active = 1 WHERE id = ?')->execute([$id]);
+            $db->prepare('UPDATE users SET active = 1, session_ver = session_ver + 1 WHERE id = ?')->execute([$id]);
             log_history('utilizador_ativado', $u['username'], 'Por ' . $eu['username']);
             flash('success', "«{$u['username']}» foi ativado.");
         } elseif ($acao === 'eliminar') {

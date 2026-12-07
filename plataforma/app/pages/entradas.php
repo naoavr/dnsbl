@@ -194,10 +194,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash('error', "Não é possível reativar {$e['cidr']}: inclui servidores próprios (" . implode(', ', array_keys($propriosDentro))
                     . '). Para bloquear a rede deixando-os de fora, use «Bloquear» (ficam em Protegidos ao confirmar).');
             } elseif ($p = find_protected_containing($db, $r)) {
-                flash('error', "Não é possível reativar {$e['cidr']}: está dentro do intervalo protegido {$p['cidr']}.");
+                flash('error', "Não é possível reativar {$e['cidr']}: está dentro do intervalo protegido {$p['cidr']}."
+                    . ($p['origem'] === 'remocao' ? ' É uma exceção por pedido de remoção: para voltar a bloquear, use «Bloquear» (retira a exceção ao confirmar).' : ''));
             } elseif ($pv = fornecedor_que_contem($db, $r)) {
                 flash('error', "Não é possível reativar {$e['cidr']}: pertence a {$pv['name']} (rede {$pv['cidr']}).");
-            } elseif ($c = find_covering_active($db, $r, $id)) {
+            } elseif ($c = find_covering_active($db, $r, $id, null)) {
                 flash('error', "{$e['cidr']} já está bloqueado pela entrada {$c['cidr']}.");
             } else {
                 zone_mark_dirty();

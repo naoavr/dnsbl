@@ -27,11 +27,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($v['den_servidores'] === '') $errs[] = 'Indique os nomes dos seus servidores de correio (ex.: *.3rhost.pt).';
         if ($v['den_ativa'] === '1' && ($v['den_host'] === '' || $v['den_user'] === '')) $errs[] = 'Para ativar, indique o servidor e o utilizador da caixa.';
         if (!$errs) {
+            // A palavra-passe guardada só serve para o servidor e utilizador onde foi escrita (ver Alertas)
+            $mudou = false;
+            foreach (['den_host', 'den_port', 'den_seguranca', 'den_user'] as $k) {
+                $mudou = $mudou || setting($k) !== $v[$k];
+            }
             foreach ($v as $k => $x) {
                 setting_set($k, $x);
             }
-            if ((string)($_POST['den_pass'] ?? '') !== '') {
-                setting_set('den_pass', (string)$_POST['den_pass']);
+            $novaPass = (string)($_POST['den_pass'] ?? '');
+            if (!empty($_POST['remover_pass'])) {
+                setting_set('den_pass', '');
+            } elseif ($novaPass !== '') {
+                setting_set('den_pass', $novaPass);
+            } elseif ($mudou && setting('den_pass') !== '') {
+                setting_set('den_pass', '');
+                flash('warn', 'O servidor, a porta, a segurança ou o utilizador POP3 mudaram: a palavra-passe guardada foi apagada. Escreva-a de novo.');
             }
             log_history('definicoes_alteradas', 'denúncias', ($v['den_ativa'] === '1' ? 'ativas' : 'inativas') . '; POP3 ' . ($v['den_host'] ?: '—'));
             flash('success', 'Configuração das denúncias guardada.');
@@ -63,9 +74,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $motivo = trim((string)($_POST['motivo'] ?? ''));
             $expErr = null;
             $exp = parse_expiry((string)($_POST['expira'] ?? '30d'), '', $expErr);
-            $res = entries_add($db, [['token' => $ip, 'motivo' => $motivo !== '' ? mb_substr($motivo, 0, 200) : 'Spam denunciado', 'expira' => $exp === false ? null : $exp, 'origem' => 'denuncia:' . $ids[0]]], true);
+            if ($exp === false) {
+                flash('error', 'Não foi bloqueado: ' . ($expErr ?: 'expiração inválida.'));
+                redirect(url('denuncias'));
+            }
+            // Os avisos (nome reverso de fornecedor, redes protegidas, …) só são ignorados com «Bloquear mesmo assim»
+            $mesmoAssim = !empty($_POST['mesmo_assim']);
+            $res = entries_add($db, [['token' => $ip, 'motivo' => $motivo !== '' ? mb_substr($motivo, 0, 200) : 'Spam denunciado', 'expira' => $exp,
+                'origem' => 'denuncia:' . $ids[0], 'forcar_fornecedor' => $mesmoAssim]], $mesmoAssim);
             if (!$res['added']) {
-                flash('error', 'Não foi bloqueado: ' . implode(' ', $res['errors']));
+                $msg = $res['errors'] ?: $res['warnings'];
+                flash($res['errors'] ? 'error' : 'warn', 'Não foi bloqueado: ' . implode(' ', $msg)
+                    . ($mesmoAssim ? '' : ' Se tem a certeza, marque «Bloquear mesmo assim» e repita.'));
                 redirect(url('denuncias'));
             }
             zone_write_flash();
@@ -128,11 +148,15 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                     <dl class="stats">
                         <div><dt>Denunciado por</dt><dd class="cell-wrap"><?= h(str_replace(',', ', ', (string)$g['quem'])) ?></dd></div>
                         <?php if ($og = origem_ip((string)$g['ip'])): ?><div><dt>Origem</dt><dd><?= h(pais_nome($og['pais'])) ?> · AS<?= (int)$og['asn'] ?> <?= h($og['operador']) ?></dd></div><?php endif; ?>
-                        <div><dt>Nome reverso</dt><dd class="mono small"><?= h($g['ptr'] !== '' ? $g['ptr'] : (ip_ptr($g['ip']) ?? 'sem PTR')) ?></dd></div>
+                        <?php $gPtr = $g['ptr'] !== '' ? (string)$g['ptr'] : (string)(ip_ptr($g['ip']) ?? ''); ?>
+                        <div><dt>Nome reverso</dt><dd class="mono small"><?= h($gPtr !== '' ? $gPtr : 'sem PTR') ?></dd></div>
                         <?php foreach ($ex as $x): ?>
                             <div><dt>Mensagem</dt><dd class="cell-wrap"><?= h($x['spam_subject'] !== '' ? $x['spam_subject'] : '(sem assunto)') ?><div class="muted small"><?= h($x['spam_from']) ?></div></dd></div>
                         <?php endforeach; ?>
                     </dl>
+                    <?php if ($gProv = ptr_provider($gPtr)): ?>
+                        <p class="note note-warn">O nome reverso indica <?= h($gProv) ?>: pode ser um servidor de um fornecedor partilhado. Bloqueá-lo afetaria todos os remetentes desse fornecedor.</p>
+                    <?php endif; ?>
                     <form method="post" action="<?= h(url('denuncias')) ?>" class="field-row">
                         <?= csrf_field() ?><input type="hidden" name="ip" value="<?= h($g['ip']) ?>">
                         <label class="field field-grow"><span>Motivo</span><input type="text" name="motivo" maxlength="200" value="<?= h('Spam denunciado (' . (int)$g['n'] . ' ' . ((int)$g['n'] === 1 ? 'denúncia' : 'denúncias') . ')') ?>"></label>
@@ -140,6 +164,7 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <span>Expiração</span>
                             <select name="expira"><?php foreach (expiry_options() as $k => $v): if ($k === 'data') continue; ?><option value="<?= h($k) ?>"<?= $k === '30d' ? ' selected' : '' ?>><?= h($v) ?></option><?php endforeach; ?></select>
                         </label>
+                        <label class="check" style="align-self:flex-end"><input type="checkbox" name="mesmo_assim" value="1"> <span>Bloquear mesmo assim<span class="muted small"> (ignora os avisos)</span></span></label>
                         <div class="form-actions" style="align-self:flex-end">
                             <button class="btn btn-primary" type="submit" name="acao" value="bloquear"><?= icon('ban') ?>Bloquear</button>
                             <button class="btn btn-ghost" type="submit" name="acao" value="ignorar">Ignorar</button>
@@ -193,6 +218,9 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                     <label class="field field-grow"><span>Utilizador</span><input type="text" name="den_user" value="<?= h(setting('den_user')) ?>" placeholder="spam@3rhost.pt" autocomplete="off"></label>
                     <label class="field field-grow"><span>Palavra-passe</span><input type="password" name="den_pass" autocomplete="new-password" placeholder="<?= setting('den_pass') !== '' ? 'Guardada — escreva para substituir' : '' ?>"></label>
                 </div>
+                <?php if (setting('den_pass') !== ''): ?>
+                    <label class="check"><input type="checkbox" name="remover_pass" value="1"> Remover a palavra-passe guardada</label>
+                <?php endif; ?>
                 <label class="check"><input type="checkbox" name="den_apagar" value="1"<?= setting('den_apagar') === '1' ? ' checked' : '' ?>> Apagar as mensagens depois de lidas</label>
                 <label class="check"><input type="checkbox" name="den_responder" value="1"<?= setting('den_responder', '1') === '1' ? ' checked' : '' ?>> Responder ao cliente quando a denúncia não pode ser processada (com as instruções para reencaminhar como anexo; no máximo uma por remetente e <?= DEN_RESPOSTAS_DIA ?> no total por dia)</label>
                 <?php if (setting('smtp_host') === ''): ?><p class="muted small">A resposta usa o servidor SMTP configurado em Alertas, que ainda não está preenchido.</p><?php endif; ?>

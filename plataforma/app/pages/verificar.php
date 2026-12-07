@@ -58,11 +58,7 @@ if ($valido && $ativa && $entrada && $_SERVER['REQUEST_METHOD'] === 'POST' && ($
         db()->prepare('INSERT INTO removal_requests (ip, entry_id, email, name, message, client_ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
             ->execute([$ipIn, $entrada['id'], $form['email'], $form['nome'], $form['mensagem'], client_ip(), now()]);
         log_history('remocao_pedida', $ipIn, $form['email'] . ($form['nome'] !== '' ? " ({$form['nome']})" : ''), 'público');
-        if (setting('alertas_ativos') === '1' && alertas_configurados()) {
-            alerta_enviar("Pedido de remoção: {$ipIn}", "Foi pedido a remoção de {$ipIn} (entrada {$entrada['cidr']}).\n\n"
-                . "Requerente: {$form['email']}" . ($form['nome'] !== '' ? " ({$form['nome']})" : '') . "\n\nMensagem:\n{$form['mensagem']}\n\n"
-                . 'Decida em Lista negra → Pedidos de remoção.');
-        }
+        // O alerta por email segue no resumo horário da tarefa cron (alertas_verificar)
         $enviado = true;
     }
 }

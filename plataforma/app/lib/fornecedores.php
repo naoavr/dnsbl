@@ -14,6 +14,73 @@ defined('APP_ROOT') || exit;
 
 const FORNECEDORES_TTL     = 86400;  // atualização diária
 const SPF_MAX_CONSULTAS    = 40;     // consultas DNS por fornecedor (inclui os «include»)
+const FORNECEDORES_REDUCAO = 0.70;   // uma leitura com menos de 70 % dos endereços anteriores fica suspensa
+
+/**
+ * Modo estrito (atualização dos fornecedores): uma consulta DNS que falhe (tempo esgotado, SERVFAIL, …)
+ * lança exceção em vez de ser tratada como «sem registo». Assim uma falha num «include» não deixa o
+ * fornecedor só com parte das redes. Sem argumento devolve o modo atual.
+ */
+function spf_estrito(?bool $ativar = null): bool
+{
+    static $estrito = false;
+    if ($ativar !== null) {
+        $estrito = $ativar;
+    }
+    return $estrito;
+}
+
+/**
+ * Consulta com o dig e devolve as linhas de resposta do tipo pedido (dados já sem nome/TTL/classe),
+ * ou null se o dig não estiver disponível ou o nome tiver caracteres inválidos.
+ * Em modo estrito, uma falha (código de saída ≠ 0, ou estado diferente de NOERROR/NXDOMAIN) lança exceção.
+ */
+function spf_dig_consulta(string $tipo, string $nome): ?array
+{
+    $dig = spf_dig();
+    if (!$dig || !preg_match('/^[A-Za-z0-9._-]+$/', $nome)) {
+        return null;
+    }
+    $saida = [];
+    $rc = 0;
+    exec(escapeshellarg($dig) . ' +noall +comments +answer +time=3 +tries=2 ' . $tipo . ' ' . escapeshellarg($nome) . ' 2>&1', $saida, $rc);
+    $estado = '';
+    foreach ($saida as $l) {
+        if (preg_match('/status:\s*([A-Z]+)/', $l, $m)) {
+            $estado = $m[1];
+            break;
+        }
+    }
+    if ($rc !== 0 || !in_array($estado, ['NOERROR', 'NXDOMAIN'], true)) {
+        if (spf_estrito()) {
+            throw new RuntimeException("Falha na consulta DNS {$tipo} de {$nome} (" . ($estado !== '' ? $estado : ($rc !== 0 ? "dig terminou com o código {$rc}" : 'sem resposta')) . ').');
+        }
+        return [];
+    }
+    $out = [];
+    foreach ($saida as $l) {
+        if ($l === '' || $l[0] === ';') {
+            continue;
+        }
+        if (preg_match('/^\S+\s+\d+\s+IN\s+' . preg_quote($tipo, '/') . '\s+(.*)$/', $l, $m)) {
+            $out[] = trim($m[1]);
+        }
+    }
+    return $out;
+}
+
+/** dns_get_record() com o modo estrito: false (falha) lança exceção. */
+function spf_dns_get(string $nome, int $tipo): array
+{
+    $r = @dns_get_record($nome, $tipo);
+    if ($r === false) {
+        if (spf_estrito()) {
+            throw new RuntimeException("Falha na consulta DNS de {$nome}.");
+        }
+        return [];
+    }
+    return $r;
+}
 
 /** O comando dig está disponível? (mais rápido e fiável com respostas TXT grandes) */
 function spf_dig(): ?string
@@ -36,20 +103,17 @@ function spf_dig(): ?string
 /** Lê os registos TXT de um nome. */
 function spf_txt(string $nome): array
 {
-    if (($dig = spf_dig()) && preg_match('/^[A-Za-z0-9._-]+$/', $nome)) {
-        $saida = (string)shell_exec(escapeshellarg($dig) . ' +short +time=3 +tries=2 TXT ' . escapeshellarg($nome) . ' 2>/dev/null');
+    $linhas = spf_dig_consulta('TXT', $nome);
+    if ($linhas !== null) {
         $out = [];
-        foreach (preg_split('/\R/', trim($saida)) as $l) {
+        foreach ($linhas as $l) {
             if (preg_match_all('/"((?:[^"\\\\]|\\\\.)*)"/', $l, $m)) {
                 $out[] = implode('', $m[1]);
             }
         }
         return $out;
     }
-    $r = @dns_get_record($nome, DNS_TXT);
-    if (!is_array($r)) {
-        return [];
-    }
+    $r = spf_dns_get($nome, DNS_TXT);
     $out = [];
     foreach ($r as $x) {
         $t = isset($x['entries']) ? implode('', (array)$x['entries']) : (string)($x['txt'] ?? '');
@@ -61,12 +125,27 @@ function spf_txt(string $nome): array
 /** IPv4 de um nome (para os mecanismos «a» e «mx» do SPF). */
 function spf_a(string $nome): array
 {
-    if (($dig = spf_dig()) && preg_match('/^[A-Za-z0-9._-]+$/', $nome)) {
-        $saida = (string)shell_exec(escapeshellarg($dig) . ' +short +time=3 +tries=2 A ' . escapeshellarg($nome) . ' 2>/dev/null');
-        return array_values(array_filter(preg_split('/\R/', trim($saida)), fn ($x) => filter_var($x, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)));
+    $linhas = spf_dig_consulta('A', $nome);
+    if ($linhas !== null) {
+        return array_values(array_filter($linhas, fn ($x) => filter_var($x, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)));
     }
-    $r = @dns_get_record($nome, DNS_A);
-    return is_array($r) ? array_values(array_filter(array_column($r, 'ip'))) : [];
+    return array_values(array_filter(array_column(spf_dns_get($nome, DNS_A), 'ip')));
+}
+
+/** Servidores MX de um nome (até 10). */
+function spf_mx(string $nome): array
+{
+    $linhas = spf_dig_consulta('MX', $nome);
+    if ($linhas !== null) {
+        $out = [];
+        foreach ($linhas as $l) {
+            if (preg_match('/^\d+\s+(\S+)$/', $l, $m)) {
+                $out[] = strtolower(rtrim($m[1], '.'));
+            }
+        }
+        return array_slice($out, 0, 10);
+    }
+    return array_slice(array_map(fn ($x) => (string)$x['target'], spf_dns_get($nome, DNS_MX)), 0, 10);
 }
 
 /**
@@ -76,7 +155,13 @@ function spf_a(string $nome): array
 function spf_redes(string $dominio, int &$consultas, array &$vistos = []): array
 {
     $dominio = strtolower(rtrim($dominio, '.'));
-    if (isset($vistos[$dominio]) || $consultas >= SPF_MAX_CONSULTAS) {
+    if (isset($vistos[$dominio])) {
+        return [];
+    }
+    if ($consultas >= SPF_MAX_CONSULTAS) {
+        if (spf_estrito()) {
+            throw new RuntimeException('O SPF precisa de mais de ' . SPF_MAX_CONSULTAS . " consultas DNS (parou em {$dominio}): leitura incompleta, atualização cancelada.");
+        }
         return [];
     }
     $vistos[$dominio] = true;
@@ -110,10 +195,9 @@ function spf_redes(string $dominio, int &$consultas, array &$vistos = []): array
             }
         } elseif (preg_match('#^mx(?::([^/]+))?(?:/(\d+))?$#i', $termo, $m)) {
             $consultas++;
-            $mx = @dns_get_record(($m[1] ?? '') !== '' ? $m[1] : $dominio, DNS_MX) ?: [];
-            foreach (array_slice($mx, 0, 10) as $x) {
+            foreach (spf_mx(($m[1] ?? '') !== '' ? $m[1] : $dominio) as $alvo) {
                 $consultas++;
-                foreach (spf_a((string)$x['target']) as $ip) {
+                foreach (spf_a($alvo) as $ip) {
                     $redes[] = $ip . (isset($m[2]) && $m[2] !== '' ? '/' . $m[2] : '');
                 }
             }
@@ -122,14 +206,25 @@ function spf_redes(string $dominio, int &$consultas, array &$vistos = []): array
     return $redes;
 }
 
-/** Atualiza as redes de um fornecedor. Devolve o número de redes ou lança exceção. */
-function fornecedor_atualizar(array $p): int
+/**
+ * Atualiza as redes de um fornecedor. Devolve o número de redes ou lança exceção (as redes anteriores mantêm-se).
+ * A leitura é estrita: qualquer consulta que falhe, ou o limite de consultas, cancela a atualização.
+ * Uma leitura que reduza os endereços protegidos para menos de 70 % fica suspensa, salvo com $aceitarReducao
+ * («Atualizar agora» na página Fornecedores).
+ */
+function fornecedor_atualizar(array $p, bool $aceitarReducao = false): int
 {
     $db = db();
     $consultas = 0;
     $vistos = [];
     $redes = [];
-    foreach (spf_redes((string)$p['spf_domain'], $consultas, $vistos) as $c) {
+    spf_estrito(true);
+    try {
+        $lidas = spf_redes((string)$p['spf_domain'], $consultas, $vistos);
+    } finally {
+        spf_estrito(false);
+    }
+    foreach ($lidas as $c) {
         $r = ip_parse((string)$c);
         if (!$r || $r['prefix'] < 8 || ip_reserved_match($r)) {
             continue;
@@ -138,6 +233,16 @@ function fornecedor_atualizar(array $p): int
     }
     if (!$redes) {
         throw new RuntimeException("Não foi possível ler redes IPv4 do SPF de {$p['spf_domain']}.");
+    }
+    if (!$aceitarReducao) {
+        $st = $db->prepare('SELECT COALESCE(SUM(ip_end - ip_start + 1), 0) FROM provider_ranges WHERE provider_id = ?');
+        $st->execute([$p['id']]);
+        $antes = (int)$st->fetchColumn();
+        $depois = array_sum(array_map(fn ($r) => $r['end'] - $r['start'] + 1, $redes));
+        if ($antes > 0 && $depois < $antes * FORNECEDORES_REDUCAO) {
+            throw new RuntimeException('A leitura do SPF reduziria os endereços protegidos para ' . (int)round($depois * 100 / $antes)
+                . ' % dos anteriores: atualização suspensa (as redes anteriores mantêm-se). Se a mudança for real, use «Atualizar agora».');
+        }
     }
     $db->beginTransaction();
     try {
@@ -169,7 +274,7 @@ function fornecedores_atualizar(bool $forcar = false): array
     $res = [];
     foreach (db()->query('SELECT * FROM providers WHERE active = 1 ORDER BY id')->fetchAll() as $p) {
         try {
-            $res[$p['name']] = fornecedor_atualizar($p);
+            $res[$p['name']] = fornecedor_atualizar($p, $forcar);
         } catch (Throwable $e) {
             db()->prepare('UPDATE providers SET error = ? WHERE id = ?')->execute([$e->getMessage(), $p['id']]);
             $res[$p['name']] = $e->getMessage();

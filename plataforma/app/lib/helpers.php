@@ -132,12 +132,16 @@ function login_ip_chave(string $ip): string
     return $ip;
 }
 
-/** Estado da tarefa periódica: considera-se parada se não correr há mais de 5 minutos. */
+/**
+ * Estado da tarefa cron (bin/dnsbl-cron.php): parada se não correr há mais de 5 minutos.
+ * Usa a hora escrita só pela linha de comandos (cron_cli_em): as tarefas que correm nos pedidos
+ * web não escondem um cron parado. 'web' é a última execução por qualquer via.
+ */
 function cron_status(): array
 {
-    $last = setting('cron_last_run');
+    $last = setting('cron_cli_em');
     $ok   = $last !== '' && strtotime($last) >= time() - 300;
-    return ['ok' => $ok, 'last' => $last];
+    return ['ok' => $ok, 'last' => $last, 'web' => setting('cron_last_run')];
 }
 
 /**

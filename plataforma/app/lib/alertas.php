@@ -5,14 +5,20 @@ defined('APP_ROOT') || exit;
 /*
  * DNSBL v1.8 — alertas por email (SMTP)
  *
- * Verificados pelas tarefas automáticas (de minuto a minuto). Cada situação
- * gera um só email quando começa (e outro quando termina, se fizer sentido):
+ * Verificados pela tarefa cron (bin/dnsbl-cron.php, de minuto a minuto), fora do bloqueio das
+ * outras tarefas e nunca durante um pedido web: um servidor SMTP lento não atrasa nada.
+ * Depois de uma falha de envio, os alertas ficam em pausa 15 minutos (só a primeira falha vai para
+ * o Histórico). Cada situação gera um só email quando começa (e outro quando termina, se fizer sentido):
  *   - servidor DNS sem serviço / recuperado
  *   - certificado SSL a 14, 7, 3 e 1 dias do fim (e expirado)
  *   - erro na geração da zona / resolvido
  *   - nova versão no GitHub
  *   - cópia de segurança diária falhada
+ *   - denúncias e pedidos de remoção novos (resumo, no máximo um email por hora)
  */
+
+const SMTP_PRAZO        = 25;   // segundos, no total, para enviar um email
+const ALERTAS_PAUSA     = 900;  // depois de uma falha, não tenta enviar durante 15 minutos
 
 function alertas_destinatarios(): array
 {
@@ -49,16 +55,53 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
     if ($seg !== 'ssl' && $seg !== 'tls' && $user !== '' && !servidor_local($host)) {
         throw new RuntimeException('Autenticação SMTP sem TLS recusada: a palavra-passe passaria em claro pela rede. Escolha SSL/TLS ou STARTTLS.');
     }
+    $limite = microtime(true) + SMTP_PRAZO; // prazo total: um servidor que responde aos bocadinhos não prende a tarefa
+    $resta = function () use ($limite, $host): float {
+        $r = $limite - microtime(true);
+        if ($r <= 0) {
+            throw new RuntimeException("O servidor SMTP {$host} não respondeu a tempo (mais de " . SMTP_PRAZO . ' segundos).');
+        }
+        return $r;
+    };
     $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'SNI_enabled' => true, 'peer_name' => $host]]);
-    $s = @stream_socket_client(($seg === 'ssl' ? 'ssl://' : 'tcp://') . $host . ':' . $port, $errno, $errstr, 15, STREAM_CLIENT_CONNECT, $ctx);
+    $s = @stream_socket_client(($seg === 'ssl' ? 'ssl://' : 'tcp://') . $host . ':' . $port, $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
     if (!$s) {
         throw new RuntimeException("Sem ligação a {$host}:{$port} ({$errstr}).");
     }
-    stream_set_timeout($s, 30);
 
-    $ler = function () use ($s): string {
+    // Leitura com prazo real: um servidor que manda um byte de cada vez não consegue esticar o tempo
+    $buf = '';
+    $linha = function () use ($s, $resta, &$buf): ?string {
+        // Sem bloqueio durante a leitura (com TLS, o stream_select não vê os dados já decifrados em memória)
+        stream_set_blocking($s, false);
+        try {
+            while (($p = strpos($buf, "\n")) === false) {
+                if (strlen($buf) > 65536) {
+                    throw new RuntimeException('Resposta SMTP demasiado longa.');
+                }
+                $d = fread($s, 8192);
+                if ($d !== false && $d !== '') {
+                    $buf .= $d;
+                    continue;
+                }
+                if (feof($s)) {
+                    return $buf === '' ? null : $buf;
+                }
+                $t = $resta(); // lança a exceção quando o prazo acaba
+                $r = [$s];
+                $w = $e = null;
+                @stream_select($r, $w, $e, 0, (int)(min($t, 1.0) * 1e6));
+            }
+        } finally {
+            stream_set_blocking($s, true);
+        }
+        $l = substr($buf, 0, $p + 1);
+        $buf = (string)substr($buf, $p + 1);
+        return $l;
+    };
+    $ler = function () use ($linha): string {
         $r = '';
-        while (($l = fgets($s, 1024)) !== false) {
+        while (($l = $linha()) !== null) {
             $r .= $l;
             if (strlen($l) < 4 || $l[3] === ' ') {
                 break;
@@ -66,8 +109,9 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
         }
         return $r;
     };
-    $cmd = function (?string $c, array $ok, string $mostrar = '') use ($s, $ler): string {
+    $cmd = function (?string $c, array $ok, string $mostrar = '') use ($s, $ler, $resta): string {
         if ($c !== null) {
+            $resta();
             fwrite($s, $c . "\r\n");
         }
         $r = $ler();
@@ -86,6 +130,8 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
                 throw new RuntimeException('O servidor SMTP não oferece STARTTLS. Escolha outra segurança ou porta.');
             }
             $cmd('STARTTLS', [220]);
+            $t = $resta();
+            stream_set_timeout($s, (int)ceil($t));
             if (!@stream_socket_enable_crypto($s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
                 throw new RuntimeException('Falhou a negociação TLS (certificado do servidor SMTP inválido?).');
             }
@@ -112,6 +158,7 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
              . "Content-Transfer-Encoding: base64\r\n"
              . "Auto-Submitted: auto-generated\r\n\r\n"
              . chunk_split(base64_encode($texto), 76, "\r\n");
+        $resta();
         fwrite($s, $msg . ".\r\n");
         $cmd(null, [250], 'a mensagem');
         @fwrite($s, "QUIT\r\n");
@@ -120,26 +167,63 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
     }
 }
 
-/** Envia um alerta e regista o resultado no Histórico. */
-function alerta_enviar(string $assunto, string $texto): bool
+/**
+ * Envia um alerta e regista o resultado no Histórico.
+ * Depois de uma falha, não tenta durante ALERTAS_PAUSA segundos (devolve false sem ligar); só a primeira
+ * falha de cada série fica no Histórico. Com $forcar (email de teste) ignora a pausa e regista sempre.
+ */
+function alerta_enviar(string $assunto, string $texto, bool $forcar = false): bool
 {
+    if (!$forcar && (int)setting('alertas_pausa_ate', '0') > time()) {
+        return false;
+    }
     $zona = setting('zone');
     $url  = setting('url_site');
     $corpo = $texto . "\n\n--\nDNSBL {$zona}" . ($url !== '' ? "\n{$url}" : '') . "\nMensagem automática enviada em " . fmt_dt(now()) . '.';
     try {
         smtp_enviar(alertas_destinatarios(), "[DNSBL {$zona}] {$assunto}", $corpo);
         log_history('alerta_enviado', $assunto, implode(', ', alertas_destinatarios()), 'sistema');
+        if (setting('alertas_falha') !== '' || setting('alertas_pausa_ate', '0') !== '0') {
+            setting_set('alertas_falha', '');
+            setting_set('alertas_pausa_ate', '0');
+        }
         return true;
     } catch (Throwable $e) {
-        log_history('alerta_falhou', $assunto, $e->getMessage(), 'sistema');
+        if ($forcar || setting('alertas_falha') === '') {
+            log_history('alerta_falhou', $assunto, $e->getMessage() . ($forcar ? '' : ' (os alertas ficam em pausa 15 minutos; novas falhas não são registadas até um envio correr bem)'), 'sistema');
+        }
+        if (!$forcar) {
+            setting_set('alertas_falha', now() . ' — ' . mb_substr($e->getMessage(), 0, 300));
+            setting_set('alertas_pausa_ate', (string)(time() + ALERTAS_PAUSA));
+        }
         return false;
     }
+}
+
+/** Corre a verificação dos alertas com um bloqueio próprio (só na linha de comandos). */
+function alertas_correr(): void
+{
+    if (PHP_SAPI !== 'cli') {
+        return;
+    }
+    $lock = @fopen(APP_ROOT . '/data/.alertas.lock', 'c');
+    if (!$lock) {
+        return;
+    }
+    if (flock($lock, LOCK_EX | LOCK_NB)) {
+        try {
+            alertas_verificar();
+        } finally {
+            flock($lock, LOCK_UN);
+        }
+    }
+    fclose($lock);
 }
 
 /** Verifica todas as situações e envia os alertas que ainda não foram enviados. */
 function alertas_verificar(): void
 {
-    if (setting('alertas_ativos') !== '1' || !alertas_configurados()) {
+    if (setting('alertas_ativos') !== '1' || !alertas_configurados() || (int)setting('alertas_pausa_ate', '0') > time()) {
         return;
     }
     $estado = json_decode(setting('alertas_estado'), true) ?: [];
@@ -227,6 +311,20 @@ function alertas_verificar(): void
         if ($linhas && alerta_enviar('Novas denúncias de spam', "Há denúncias novas por decidir:\n" . implode("\n", $linhas) . "\n\nDecida em Lista negra → Denúncias.")) {
             $estado['denuncias'] = $ultimaDen;
             $estado['denuncias_em'] = time();
+        }
+    }
+
+    // Pedidos de remoção novos (resumo, no máximo um email por hora; antes era um email por pedido, no pedido web)
+    $ultimoPed = (int)db()->query("SELECT COALESCE(MAX(id), 0) FROM removal_requests WHERE status = 'pendente'")->fetchColumn();
+    if (!isset($estado['pedidos'])) {
+        $estado['pedidos'] = $ultimoPed; // primeira vez: só avisa dos pedidos que chegarem a partir de agora
+    } elseif ($ultimoPed > (int)$estado['pedidos'] && (int)($estado['pedidos_em'] ?? 0) < time() - 3600) {
+        $st = db()->prepare("SELECT ip, email FROM removal_requests WHERE status = 'pendente' AND id > ? ORDER BY id LIMIT 20");
+        $st->execute([(int)$estado['pedidos']]);
+        $linhas = array_map(fn ($r) => "  {$r['ip']} — {$r['email']}", $st->fetchAll());
+        if ($linhas && alerta_enviar('Novos pedidos de remoção', "Há pedidos de remoção novos por decidir:\n" . implode("\n", $linhas) . "\n\nDecida em Lista negra → Pedidos de remoção.")) {
+            $estado['pedidos'] = $ultimoPed;
+            $estado['pedidos_em'] = time();
         }
     }
 

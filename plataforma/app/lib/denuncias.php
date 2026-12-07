@@ -19,9 +19,29 @@ const DEN_RESPOSTAS_DIA = 20;           // respostas automáticas no total, a ca
 
 // ------------------------------------------------------------------ POP3
 
-function pop3_ler($s, bool $multi): string
+/** Lê uma linha inteira (fgets devolve pedaços de linhas longas: junta-os até ao fim da linha). */
+function pop3_linha($s)
 {
     $l = fgets($s, 8192);
+    if ($l === false) {
+        return false;
+    }
+    while (substr($l, -1) !== "\n") {
+        $mais = fgets($s, 8192);
+        if ($mais === false) {
+            break;
+        }
+        $l .= $mais;
+        if (strlen($l) > DEN_MAX_TAMANHO + 65536) {
+            throw new RuntimeException('Mensagem demasiado grande.');
+        }
+    }
+    return $l;
+}
+
+function pop3_ler($s, bool $multi): string
+{
+    $l = pop3_linha($s);
     if ($l === false) {
         throw new RuntimeException('O servidor POP3 não respondeu.');
     }
@@ -32,7 +52,7 @@ function pop3_ler($s, bool $multi): string
         return $l;
     }
     $dados = '';
-    while (($l = fgets($s, 8192)) !== false) {
+    while (($l = pop3_linha($s)) !== false) {
         if ($l === ".\r\n" || $l === ".\n") {
             return $dados;
         }
@@ -190,9 +210,41 @@ function den_nosso_servidor(string $host): bool
 }
 
 /**
+ * IP de quem ligou, num cabeçalho Received escrito por um servidor nosso.
+ * Formatos: Postfix «from HELO (RDNS [IP])», Exim «from RDNS ([IP]:porta helo=HELO)» ou «from [IP] (helo=HELO)».
+ * O HELO é escolhido por quem envia (pode trazer «[8.8.8.8]»): retira-se «helo=…» e usa-se o ÚLTIMO
+ * endereço entre parênteses retos da parte «from», que é sempre o escrito pelo nosso servidor.
+ * Devolve ['ip' => …, 'v6' => bool], ou null se não houver IP.
+ */
+function den_ip_do_received(string $rec): ?array
+{
+    $de = preg_split('/\bby\s/i', preg_replace('/\s+/', ' ', $rec), 2)[0];
+    $de = preg_replace('/\bhelo=(\[[^\]]*\]|[^\s)]*)/i', '', $de);
+    if (!preg_match_all('/\[(?:IPv6:)?([0-9A-Fa-f:.]+)\](?::\d+)?/', $de, $m)) {
+        return null;
+    }
+    for ($i = count($m[1]) - 1; $i >= 0; $i--) {
+        $ip = $m[1][$i];
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            return ['ip' => $ip, 'v6' => false];
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            if (preg_match('/^::ffff:((?:\d{1,3}\.){3}\d{1,3})$/i', $ip, $x)) {
+                return ['ip' => $x[1], 'v6' => false];
+            }
+            return ['ip' => strtolower($ip), 'v6' => true];
+        }
+    }
+    return null;
+}
+
+/**
  * IP que entregou a mensagem aos nossos servidores: o «from» do primeiro
  * cabeçalho Received (de cima para baixo) acrescentado por um servidor nosso,
  * ignorando saltos internos (IPs reservados ou protegidos).
+ * Um Received nosso com «from» mas sem IP reconhecível termina a procura (devolve 'erro'):
+ * descer mais na cadeia seria confiar em cabeçalhos escritos por quem enviou o spam.
+ * Devolve ['ip', 'v6', 'por', 'linha'], ['erro' => texto] ou null (nenhum Received nosso).
  */
 function den_ip_origem(array $h): ?array
 {
@@ -201,16 +253,24 @@ function den_ip_origem(array $h): ?array
         if (!preg_match('/\bby\s+([A-Za-z0-9._-]+)/i', $rec, $by) || !den_nosso_servidor($by[1])) {
             continue;
         }
-        $de = preg_split('/\bby\b/i', $rec, 2)[0];
-        if (!preg_match('/[\[(](?:IPv6:[^\])]*\s*)?((?:\d{1,3}\.){3}\d{1,3})[\])]/', $de, $m)) {
-            continue;
+        $x = den_ip_do_received($rec);
+        if ($x === null) {
+            // Entrega local (LMTP, pipe, …) ou sem «from»: não diz de onde veio, passa ao seguinte
+            if (!preg_match('/^\s*from\s/i', $rec) || preg_match('/\bwith\s+(LMTPS?A?|local|pipe|smtp-local)\b/i', $rec)) {
+                continue;
+            }
+            return ['erro' => 'O cabeçalho Received do nosso servidor ' . strtolower($by[1]) . ' não tem um IP reconhecível: '
+                . mb_substr(trim(preg_replace('/\s+/', ' ', $rec)), 0, 200)];
         }
-        $ip = $m[1];
-        $r = ip_parse($ip);
-        if (!$r || ip_reserved_match($r) || find_protected_containing($db, $r)) {
-            continue; // salto interno: continua no cabeçalho seguinte
+        if (!$x['v6']) {
+            $r = ip_parse($x['ip']);
+            if (!$r || ip_reserved_match($r) || find_protected_containing($db, $r, true)) {
+                continue; // salto interno: continua no cabeçalho seguinte
+            }
+        } elseif (preg_match('/^(::1$|fe80:|fc|fd)/i', $x['ip'])) {
+            continue; // IPv6 local ou privado: salto interno
         }
-        return ['ip' => $ip, 'por' => strtolower($by[1]), 'linha' => mb_substr(trim($rec), 0, 300)];
+        return ['ip' => $x['ip'], 'v6' => $x['v6'], 'por' => strtolower($by[1]), 'linha' => mb_substr(trim($rec), 0, 300)];
     }
     return null;
 }
@@ -239,12 +299,18 @@ function den_remetente_autenticado(array $h): bool
         if (preg_match('/\bwith\s+(?:e?smtps?a|utf8smtps?a|asmtp|local)\b/i', $rec)) {
             return true;
         }
-        $de = preg_split('/\bby\b/i', $rec, 2)[0];
-        if (!preg_match('/[\[(](?:IPv6:[^\])]*\s*)?((?:\d{1,3}\.){3}\d{1,3})[\])]/', $de, $m)) {
+        $x = den_ip_do_received($rec);
+        if ($x === null) {
             continue; // sem IP (ex.: entrega local por LMTP)
         }
-        $r = ip_parse($m[1]);
-        if ($r && (ip_reserved_match($r) || find_protected_containing($db, $r) || ip_servidor_proprio($m[1]))) {
+        if ($x['v6']) {
+            if (preg_match('/^(::1$|fe80:|fc|fd)/i', $x['ip'])) {
+                continue;
+            }
+            return false;
+        }
+        $r = ip_parse($x['ip']);
+        if ($r && (ip_reserved_match($r) || find_protected_containing($db, $r, true) || ip_servidor_proprio($x['ip']))) {
             continue; // salto interno entre os nossos servidores
         }
         return false;
@@ -383,6 +449,15 @@ function den_tratar_mensagem(string $raw): int
         $remet   = mb_substr(mime_texto(mime_cab($sh, 'from')), 0, 200);
         $data    = mb_substr(mime_cab($sh, 'date'), 0, 60);
         $orig    = den_ip_origem($sh);
+        if ($orig && isset($orig['erro'])) {
+            $ins->execute([now(), $reporter, '', '', $remet, $assunto, $data, 'erro', $orig['erro'] . ' A denúncia não foi processada.']);
+            continue;
+        }
+        if ($orig && $orig['v6']) {
+            $ins->execute([now(), $reporter, $orig['ip'], '', $remet, $assunto, $data, 'erro',
+                "Entregue por IPv6 ({$orig['ip']}), recebido por {$orig['por']}: a lista só bloqueia IPv4."]);
+            continue;
+        }
         if (!$orig) {
             $ins->execute([now(), $reporter, '', '', $remet, $assunto, $data, 'erro',
                 'Não foi encontrado nenhum cabeçalho Received dos nossos servidores (' . setting('den_servidores') . ').']);

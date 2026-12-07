@@ -1,12 +1,12 @@
 <?php
 /*
- * DNSBL v2.9 — tarefas automáticas pela linha de comandos (OPCIONAL)
+ * DNSBL v2.10 — tarefas automáticas pela linha de comandos (de minuto a minuto)
  *
- * Desde a v1.4 as tarefas correm sozinhas quando os servidores DNS
- * sincronizam e quando se usa o backoffice. Este script só é útil se
- * quiser garantir a execução de minuto a minuto mesmo sem sincronização.
- * No ISPmanager: Agendador (cron) do utilizador do site, sem root:
- *   /opt/php81/bin/php /caminho/do/site/bin/dnsbl-cron.php
+ * O instalador cria esta tarefa em /etc/cron.d/dnsbl. A zona e a verificação DNS também
+ * correm quando se usa o backoffice, mas as denúncias por email, a atualização dos
+ * fornecedores, os dados de origem e os alertas por email só correm por aqui.
+ * Sem o instalador (ex.: ISPmanager), crie no Agendador (cron) do utilizador do site:
+ *   * * * * * /opt/php81/bin/php /caminho/do/site/bin/dnsbl-cron.php
  */
 declare(strict_types=1);
 
@@ -16,6 +16,7 @@ if (PHP_SAPI !== 'cli') {
 require dirname(__DIR__) . '/app/bootstrap.php';
 cli_require_data_owner();
 
+setting_set('cron_cli_em', now()); // o Painel avisa se a tarefa cron deixar de correr
 $r = run_periodic_tasks(true);
 if (in_array('-v', $argv, true)) {
     foreach ($r['messages'] as $m) {

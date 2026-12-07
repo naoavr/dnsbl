@@ -195,12 +195,31 @@ function find_protected(PDO $db, array $r): ?array
     return $st->fetch() ?: null;
 }
 
-/** Intervalo protegido que contém $r por inteiro (bloquear $r não teria efeito). */
-function find_protected_containing(PDO $db, array $r): ?array
+/**
+ * Intervalo protegido que contém $r por inteiro (bloquear $r não teria efeito).
+ * Com $soManuais, ignora as exceções criadas por pedidos de remoção (origem «remocao»).
+ * Havendo vários, devolve primeiro um manual.
+ */
+function find_protected_containing(PDO $db, array $r, bool $soManuais = false): ?array
 {
-    $st = $db->prepare('SELECT * FROM protected WHERE ip_start <= :s AND ip_end >= :e ORDER BY ip_start LIMIT 1');
+    $st = $db->prepare('SELECT * FROM protected WHERE ip_start <= :s AND ip_end >= :e'
+        . ($soManuais ? " AND origem <> 'remocao'" : '') . " ORDER BY origem = 'remocao', ip_start LIMIT 1");
     $st->execute([':s' => $r['start'], ':e' => $r['end']]);
     return $st->fetch() ?: null;
+}
+
+/** Retira as exceções de pedidos de remoção que contêm $r (ao voltar a bloquear). Devolve os CIDR retirados. */
+function excecoes_remocao_retirar(PDO $db, array $r, string $motivo): array
+{
+    $st = $db->prepare("SELECT * FROM protected WHERE origem = 'remocao' AND ip_start <= :s AND ip_end >= :e");
+    $st->execute([':s' => $r['start'], ':e' => $r['end']]);
+    $out = [];
+    foreach ($st->fetchAll() as $p) {
+        $db->prepare('DELETE FROM protected WHERE id = ?')->execute([$p['id']]);
+        log_history('protegido_removido', $p['cidr'], $p['description'] . ' — ' . $motivo);
+        $out[] = $p['cidr'];
+    }
+    return $out;
 }
 
 /** Intervalos protegidos dentro de $r (ficam de fora do bloqueio). */
@@ -211,10 +230,22 @@ function find_protected_inside(PDO $db, array $r): array
     return $st->fetchAll();
 }
 
-/** Entrada ativa que já cobre totalmente $r. */
-function find_covering_active(PDO $db, array $r, int $exceptId = 0): ?array
+/**
+ * Entrada ativa que já cobre totalmente $r.
+ * Com $expira (null = sem expiração, ou a data pretendida), só conta uma entrada que dure pelo menos
+ * o mesmo tempo: um bloqueio permanente não é recusado por existir outro que expira amanhã.
+ */
+function find_covering_active(PDO $db, array $r, int $exceptId = 0, $expira = false): ?array
 {
-    $st = $db->prepare('SELECT * FROM entries WHERE ' . sql_active() . ' AND ip_start <= :s AND ip_end >= :e AND id <> :id ORDER BY ip_start LIMIT 1');
-    $st->execute([':now' => now(), ':s' => $r['start'], ':e' => $r['end'], ':id' => $exceptId]);
+    $sql = 'SELECT * FROM entries WHERE ' . sql_active() . ' AND ip_start <= :s AND ip_end >= :e AND id <> :id';
+    $par = [':now' => now(), ':s' => $r['start'], ':e' => $r['end'], ':id' => $exceptId];
+    if ($expira === null) {
+        $sql .= ' AND expires_at IS NULL';
+    } elseif (is_string($expira) && $expira !== '') {
+        $sql .= ' AND (expires_at IS NULL OR expires_at >= :ate)';
+        $par[':ate'] = $expira;
+    }
+    $st = $db->prepare($sql . ' ORDER BY expires_at IS NULL DESC, expires_at DESC, ip_start LIMIT 1');
+    $st->execute($par);
     return $st->fetch() ?: null;
 }

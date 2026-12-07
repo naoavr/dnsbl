@@ -28,7 +28,7 @@ $locked   = $attempts >= LOGIN_MAX_IP;
 /** Conclui o início de sessão (depois da palavra-passe e, se ativa, do código TOTP). */
 $iniciar = function (array $u) use ($db, $ip, $ipKey): void {
     session_regenerate_id(true);
-    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
     $_SESSION['uid'] = (int)$u['id'];
     $_SESSION['sv']  = (int)($u['session_ver'] ?? 0);
     $_SESSION['last_activity'] = time();
@@ -44,12 +44,25 @@ if (!empty($_SESSION['2fa_uid']) && time() - (int)($_SESSION['2fa_t'] ?? 0) <= 3
     $st = $db->prepare('SELECT * FROM users WHERE id = ? AND active = 1');
     $st->execute([(int)$_SESSION['2fa_uid']]);
     $pend = $st->fetch() ?: null;
+    // A palavra-passe ou a verificação em dois passos mudou entretanto: o passo pendente deixa de valer
+    if ($pend !== null && (int)($pend['session_ver'] ?? 0) !== (int)($_SESSION['2fa_sv'] ?? -1)) {
+        $pend = null;
+    }
+}
+if ($pend !== null) {
+    // Muitas falhas para este utilizador (de qualquer IP) também cancelam o passo pendente
+    $st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ? AND created_at >= ?');
+    $st->execute([mb_strtolower($pend['username']), $since]);
+    if ((int)$st->fetchColumn() >= LOGIN_MAX_UTILIZADOR) {
+        $pend  = null;
+        $error = 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.';
+    }
 }
 if ($pend === null) {
-    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
 }
 if (isset($_GET['cancelar'])) {
-    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
     redirect(url('login'));
 }
 
@@ -65,14 +78,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $pend !== null && isset($_POST['cod
         $error = ($attempts + 1 >= LOGIN_MAX_IP)
             ? 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.'
             : 'Código incorreto ou já usado. Escreva o código atual da aplicação.';
-        if ($attempts + 1 >= LOGIN_MAX_IP) {
-            unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+        $st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ? AND created_at >= ?');
+        $st->execute([mb_strtolower($pend['username']), $since]);
+        $porUtilizador = (int)$st->fetchColumn() >= LOGIN_MAX_UTILIZADOR;
+        if ($porUtilizador) {
+            $error = 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.';
+        }
+        if ($attempts + 1 >= LOGIN_MAX_IP || $porUtilizador) {
+            unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
             $pend = null;
         }
     }
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['codigo']) && !isset($_POST['utilizador'])) {
+    // Código enviado depois de o passo pendente ter expirado ou sido cancelado: recomeça pela palavra-passe
+    csrf_check();
+    if ($error === '') {
+        $error = 'O pedido do código expirou. Inicie sessão novamente.';
+    }
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
-    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
     $pend = null;
     $userIn = trim((string)($_POST['utilizador'] ?? ''));
     $pass   = (string)($_POST['palavra_passe'] ?? '');
@@ -107,6 +132,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $pend !== null && isset($_POST['cod
                     session_regenerate_id(true);
                     $_SESSION['2fa_uid'] = (int)$u['id'];
                     $_SESSION['2fa_t']   = time();
+                    $_SESSION['2fa_sv']  = (int)($u['session_ver'] ?? 0);
                     redirect(url('login'));
                 }
             } else {

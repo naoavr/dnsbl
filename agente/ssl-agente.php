@@ -1,7 +1,7 @@
 #!/usr/bin/env php
 <?php
 /*
- * DNSBL — agente SSL v1.2
+ * DNSBL — agente SSL v1.3
  * Instalado em /usr/local/lib/dnsbl/ssl-agente.php (root, 0700) pelo instalador do servidor.
  *
  * Executa, como root, as operações pedidas pelo backoffice:
@@ -10,6 +10,9 @@
  *
  * SEGURANÇA: este ficheiro nunca inclui código da pasta do site (que é gravável pelo
  * utilizador do PHP). Tudo o que vem de data/ssl/ é tratado como dados não confiáveis.
+ * Tudo o que o agente faz dentro de data/ssl/ (criar, escrever, ler, apagar) corre com a
+ * identidade do utilizador do PHP (v1.3): assim, uma ligação simbólica posta pelo utilizador
+ * do PHP nunca leva o root a alterar, ler ou apagar ficheiros fora do alcance desse utilizador.
  *
  * Uso:
  *   ssl-agente.php            processa data/ssl/pedido.json (acionado pelo systemd)
@@ -19,7 +22,7 @@
  */
 declare(strict_types=1);
 
-const VERSAO_AGENTE = '1.2';
+const VERSAO_AGENTE = '1.3';
 const INSTALACAO    = '/etc/dnsbl-instalacao.conf';
 const CONF_SSL      = '/etc/dnsbl/ssl.json';
 const DIR_PROPRIO   = '/etc/dnsbl/ssl';
@@ -87,99 +90,152 @@ function guardar_conf_ssl(array $c): void
     rename($tmp, CONF_SSL);
 }
 
+/**
+ * Corre $f com a identidade do utilizador do PHP (uid, gid e grupos suplementares), e volta a root no fim.
+ * Dentro da pasta de troca nunca se usam operações por nome como root: se o utilizador do PHP trocar um
+ * ficheiro por uma ligação simbólica, o núcleo aplica as permissões dele, não as do root.
+ */
+function como_php(array $I, callable $f)
+{
+    $pw = posix_getpwnam($I['PHP_USER']);
+    if (!$pw || (int)$pw['uid'] === 0) {
+        throw new RuntimeException("Utilizador {$I['PHP_USER']} não existe ou é o root.");
+    }
+    if (!posix_initgroups($pw['name'], $pw['gid']) || !posix_setegid($pw['gid']) || !posix_seteuid($pw['uid'])) {
+        posix_seteuid(0);
+        posix_setegid(0);
+        posix_initgroups('root', 0);
+        throw new RuntimeException("Não foi possível mudar para o utilizador {$I['PHP_USER']}.");
+    }
+    $umask = umask(027);
+    try {
+        return $f($pw);
+    } finally {
+        umask($umask);
+        if (!posix_seteuid(0) || !posix_setegid(0) || !posix_initgroups('root', 0)) {
+            registo('erro: não foi possível voltar a root depois de usar a pasta de troca');
+            exit(1);
+        }
+    }
+}
+
 /** Pasta de troca com o backoffice: tem de existir, não ser ligação simbólica e pertencer ao utilizador do PHP. */
 function dir_troca(array $I): string
 {
     $dir = rtrim($I['DIR_SITE'], '/') . '/data/ssl';
-    $pw  = posix_getpwnam($I['PHP_USER']);
-    if (!$pw) {
-        throw new RuntimeException("Utilizador {$I['PHP_USER']} não existe.");
-    }
-    if (!is_dir($dir)) {
-        if (is_link($dir) || file_exists($dir)) {
-            throw new RuntimeException("{$dir} existe mas não é uma pasta.");
+    return como_php($I, function (array $pw) use ($dir): string {
+        if (!is_dir($dir) && !is_link($dir) && !file_exists($dir)) {
+            @mkdir($dir, 0750); // criada pelo próprio utilizador do PHP (a pasta data/ é dele)
         }
-        mkdir($dir, 0750, true);
-        chown($dir, $pw['uid']);
-        chgrp($dir, $pw['gid']);
-    }
-    if (is_link($dir) || realpath($dir) !== $dir || fileowner($dir) !== $pw['uid']) {
-        throw new RuntimeException("{$dir} não é de confiança (ligação simbólica ou dono errado).");
-    }
-    return $dir;
+        clearstatcache();
+        $st = @lstat($dir);
+        if (!$st || ($st['mode'] & 0170000) !== 0040000 || realpath($dir) !== $dir || $st['uid'] !== $pw['uid']) {
+            throw new RuntimeException("{$dir} não é de confiança (ligação simbólica, não é pasta ou dono errado).");
+        }
+        return $dir;
+    });
 }
 
-/** Escreve um ficheiro na pasta de troca de forma segura (sem seguir ligações simbólicas). */
+/** Verifica um caminho relativo dentro da pasta de troca (sem «..», sem caminho absoluto, pastas intermédias reais). */
+function caminho_troca(string $dir, string $rel): string
+{
+    if ($rel === '' || str_contains($rel, '..') || str_starts_with($rel, '/') || str_contains($rel, "\0")) {
+        throw new RuntimeException("{$rel}: caminho inválido.");
+    }
+    $f = $dir . '/' . $rel;
+    if (realpath(dirname($f)) !== dirname($f)) {
+        throw new RuntimeException("{$rel}: pasta inválida (ligação simbólica).");
+    }
+    return $f;
+}
+
+/** Escreve um ficheiro na pasta de troca (como utilizador do PHP; nasce com 0640 pela umask). */
 function escrever_troca(array $I, string $nome, string $conteudo): void
 {
     $dir = dir_troca($I);
-    $pw  = posix_getpwnam($I['PHP_USER']);
-    $tmp = $dir . '/.agente-' . bin2hex(random_bytes(6)) . '.tmp';
-    $f = @fopen($tmp, 'x');
-    if (!$f) {
-        throw new RuntimeException('Não foi possível escrever em ' . $dir);
-    }
-    fwrite($f, $conteudo);
-    fclose($f);
-    chown($tmp, $pw['uid']);
-    chgrp($tmp, $pw['gid']);
-    chmod($tmp, 0640);
-    rename($tmp, $dir . '/' . $nome);
+    como_php($I, function () use ($dir, $nome, $conteudo): void {
+        $tmp = $dir . '/.agente-' . bin2hex(random_bytes(6)) . '.tmp';
+        $f = @fopen($tmp, 'x');
+        if (!$f) {
+            throw new RuntimeException('Não foi possível escrever em ' . $dir);
+        }
+        fwrite($f, $conteudo);
+        fclose($f);
+        if (!@rename($tmp, caminho_troca($dir, $nome))) {
+            @unlink($tmp);
+            throw new RuntimeException('Não foi possível gravar ' . $nome . ' em ' . $dir);
+        }
+    });
 }
 
 /**
- * Lê um ficheiro da pasta de troca, sem seguir ligações simbólicas (v1.2).
- * A pasta é gravável pelo utilizador do PHP, que podia trocar o ficheiro por uma ligação simbólica
- * entre a verificação e a leitura. Por isso: abre primeiro e confirma depois, sobre o ficheiro aberto,
- * que é o mesmo da entrada da pasta (dispositivo e inode), um ficheiro normal e do utilizador do PHP;
- * as pastas intermédias também não podem ser ligações simbólicas.
+ * Lê um ficheiro da pasta de troca, como utilizador do PHP e sem seguir ligações simbólicas.
+ * Antes de abrir, a entrada tem de ser um ficheiro normal (um FIFO bloquearia o agente); depois de abrir,
+ * confirma-se sobre o ficheiro aberto que é o mesmo da entrada (dispositivo e inode) e do utilizador do PHP.
  */
 function ler_troca(array $I, string $rel, int $max = 102400): ?string
 {
     $dir = dir_troca($I);
-    if (str_contains($rel, '..') || str_starts_with($rel, '/')) {
-        throw new RuntimeException("{$rel}: caminho inválido.");
-    }
-    $f = $dir . '/' . $rel;
-    if (!file_exists($f) && !is_link($f)) {
-        return null;
-    }
-    if (realpath(dirname($f)) !== dirname($f)) {
-        throw new RuntimeException("{$rel}: pasta inválida (ligação simbólica).");
-    }
-    $pw = posix_getpwnam($I['PHP_USER']);
-    $fh = @fopen($f, 'rb');
-    if ($fh === false) {
-        throw new RuntimeException("{$rel}: não foi possível abrir.");
-    }
-    try {
-        $aberto = fstat($fh);
+    return como_php($I, function (array $pw) use ($dir, $rel, $max): ?string {
+        $f = caminho_troca($dir, $rel);
+        clearstatcache();
         $entrada = @lstat($f);
-        if (!$aberto || !$entrada
-            || ($entrada['mode'] & 0170000) !== 0100000          // a entrada da pasta não é um ficheiro normal (ex.: ligação)
-            || ($aberto['mode'] & 0170000) !== 0100000
-            || $aberto['ino'] !== $entrada['ino'] || $aberto['dev'] !== $entrada['dev']
-            || !$pw || $aberto['uid'] !== $pw['uid']) {
+        if (!$entrada) {
+            return null;
+        }
+        if (($entrada['mode'] & 0170000) !== 0100000) {
             throw new RuntimeException("{$rel}: ficheiro inválido.");
         }
-        if ($aberto['size'] > $max) {
-            throw new RuntimeException("{$rel}: ficheiro demasiado grande.");
+        $fh = @fopen($f, 'rb');
+        if ($fh === false) {
+            throw new RuntimeException("{$rel}: não foi possível abrir.");
         }
-        $dados = (string)stream_get_contents($fh, $max + 1);
-        if (strlen($dados) > $max) {
-            throw new RuntimeException("{$rel}: ficheiro demasiado grande.");
+        try {
+            $aberto = fstat($fh);
+            $entrada = @lstat($f);
+            if (!$aberto || !$entrada
+                || ($entrada['mode'] & 0170000) !== 0100000
+                || ($aberto['mode'] & 0170000) !== 0100000
+                || $aberto['ino'] !== $entrada['ino'] || $aberto['dev'] !== $entrada['dev']
+                || $aberto['uid'] !== $pw['uid']) {
+                throw new RuntimeException("{$rel}: ficheiro inválido.");
+            }
+            if ($aberto['size'] > $max) {
+                throw new RuntimeException("{$rel}: ficheiro demasiado grande.");
+            }
+            $dados = (string)stream_get_contents($fh, $max + 1);
+            if (strlen($dados) > $max) {
+                throw new RuntimeException("{$rel}: ficheiro demasiado grande.");
+            }
+            return $dados;
+        } finally {
+            fclose($fh);
         }
-        return $dados;
-    } finally {
-        fclose($fh);
-    }
+    });
 }
 
+/** Apaga uma entrada da pasta de troca (como utilizador do PHP). Uma pasta no lugar de um ficheiro é posta de lado. */
 function apagar_troca(array $I, string $rel): void
 {
-    $f = dir_troca($I) . '/' . $rel;
-    if (is_link($f) || is_file($f)) {
-        @unlink($f);
+    try {
+        $dir = dir_troca($I);
+        como_php($I, function () use ($dir, $rel): void {
+            $f = caminho_troca($dir, $rel);
+            clearstatcache();
+            $st = @lstat($f);
+            if (!$st) {
+                return;
+            }
+            if (($st['mode'] & 0170000) === 0040000) {
+                if (!@rmdir($f)) {
+                    @rename($f, $f . '.recusado-' . bin2hex(random_bytes(4)));
+                }
+                return;
+            }
+            @unlink($f); // ficheiro, ligação simbólica, FIFO…
+        });
+    } catch (Throwable $e) {
+        registo('aviso: não foi possível apagar ' . $rel . ': ' . $e->getMessage());
     }
 }
 

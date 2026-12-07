@@ -50,7 +50,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $c = $db->prepare('SELECT COUNT(*) FROM protected WHERE cidr = ?');
                 $c->execute([$r['cidr']]);
                 if (!(int)$c->fetchColumn()) {
-                    $db->prepare('INSERT INTO protected (cidr, ip_start, ip_end, description, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)')
+                    $db->prepare("INSERT INTO protected (cidr, ip_start, ip_end, description, created_at, created_by, origem) VALUES (?, ?, ?, ?, ?, ?, 'remocao')")
                        ->execute([$r['cidr'], $r['start'], $r['end'], mb_substr('Remoção pedida por ' . $pedido['email'], 0, 120), now(), username()]);
                     log_history('protegido_adicionado', $r['cidr'], 'Pedido de remoção de ' . $pedido['email'] . "; continuava na entrada {$outra['cidr']}");
                 }
@@ -68,7 +68,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $c->execute([$r['cidr']]);
         if (!(int)$c->fetchColumn()) {
             zone_mark_dirty();
-            $db->prepare('INSERT INTO protected (cidr, ip_start, ip_end, description, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)')
+            $db->prepare("INSERT INTO protected (cidr, ip_start, ip_end, description, created_at, created_by, origem) VALUES (?, ?, ?, ?, ?, ?, 'remocao')")
                ->execute([$r['cidr'], $r['start'], $r['end'], mb_substr('Remoção pedida por ' . $pedido['email'], 0, 120), now(), username()]);
             log_history('protegido_adicionado', $r['cidr'], 'Pedido de remoção de ' . $pedido['email']);
             zone_write_flash();

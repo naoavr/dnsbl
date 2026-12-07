@@ -44,10 +44,36 @@ function dominio_alvo(string $alvo): array
     return [$alvo, $email];
 }
 
-/** SPF com a origem de cada rede (para mostrar de onde veio). */
-function spf_detalhe(string $dominio, int &$consultas, array &$vistos, string $via): array
+/**
+ * Domínio registável (aproximado) de um nome: os dois últimos rótulos, ou três quando o penúltimo
+ * é um segundo nível habitual (com.pt, co.uk, com.br, …). Serve para distinguir o próprio domínio
+ * dos serviços de terceiros incluídos no SPF.
+ */
+function dominio_registavel(string $nome): string
+{
+    $l = explode('.', strtolower(rtrim($nome, '.')));
+    $n = count($l);
+    if ($n <= 2) {
+        return implode('.', $l);
+    }
+    $segundos = ['com', 'org', 'net', 'gov', 'edu', 'co', 'ac', 'nome', 'publ', 'int', 'ltd', 'plc', 'me', 'or', 'ne', 'go'];
+    return in_array($l[$n - 2], $segundos, true) && strlen($l[$n - 1]) === 2
+        ? implode('.', array_slice($l, -3))
+        : implode('.', array_slice($l, -2));
+}
+
+/**
+ * SPF com a origem de cada rede (para mostrar de onde veio).
+ * Cada rede leva 'terceiro' => true quando vem de um registo SPF de outro domínio registável
+ * (include:/redirect= para um serviço de envio de terceiros).
+ */
+function spf_detalhe(string $dominio, int &$consultas, array &$vistos, string $via, string $raiz = ''): array
 {
     $dominio = strtolower(rtrim($dominio, '.'));
+    if ($raiz === '') {
+        $raiz = dominio_registavel($dominio);
+    }
+    $terceiro = dominio_registavel($dominio) !== $raiz;
     if (isset($vistos[$dominio]) || $consultas >= SPF_MAX_CONSULTAS) {
         return [];
     }
@@ -70,21 +96,21 @@ function spf_detalhe(string $dominio, int &$consultas, array &$vistos, string $v
             continue;
         }
         if (preg_match('/^ip4:(.+)$/i', $termo, $m)) {
-            $out[] = ['rede' => $m[1], 'via' => $via];
+            $out[] = ['rede' => $m[1], 'via' => $via, 'terceiro' => $terceiro];
         } elseif (preg_match('/^(include:|redirect=)(.+)$/i', $termo, $m)) {
-            $out = array_merge($out, spf_detalhe($m[2], $consultas, $vistos, 'SPF via ' . strtolower($m[2])));
+            $out = array_merge($out, spf_detalhe($m[2], $consultas, $vistos, 'SPF via ' . strtolower($m[2]), $raiz));
         } elseif (preg_match('#^a(?::([^/]+))?(?:/(\d+))?$#i', $termo, $m)) {
             $consultas++;
             $nome = ($m[1] ?? '') !== '' ? $m[1] : $dominio;
             foreach (spf_a($nome) as $ip) {
-                $out[] = ['rede' => $ip . (isset($m[2]) && $m[2] !== '' ? '/' . $m[2] : ''), 'via' => "SPF a:{$nome}"];
+                $out[] = ['rede' => $ip . (isset($m[2]) && $m[2] !== '' ? '/' . $m[2] : ''), 'via' => "SPF a:{$nome}", 'terceiro' => $terceiro];
             }
         } elseif (preg_match('#^mx(?::([^/]+))?(?:/(\d+))?$#i', $termo, $m)) {
             $consultas++;
             $nome = ($m[1] ?? '') !== '' ? $m[1] : $dominio;
             foreach (array_slice(@dns_get_record($nome, DNS_MX) ?: [], 0, 10) as $x) {
                 foreach (spf_a((string)$x['target']) as $ip) {
-                    $out[] = ['rede' => $ip . (isset($m[2]) && $m[2] !== '' ? '/' . $m[2] : ''), 'via' => "SPF mx ({$x['target']})"];
+                    $out[] = ['rede' => $ip . (isset($m[2]) && $m[2] !== '' ? '/' . $m[2] : ''), 'via' => "SPF mx ({$x['target']})", 'terceiro' => $terceiro];
                 }
             }
         }
@@ -113,7 +139,7 @@ function dominio_proposta(string $alvo): array
     foreach (array_slice(@dns_get_record($dominio, DNS_MX) ?: [], 0, 10) as $x) {
         $mx[] = (string)$x['target'];
         foreach (spf_a((string)$x['target']) as $ip) {
-            $brutas[] = ['rede' => $ip, 'via' => "MX {$x['target']}"];
+            $brutas[] = ['rede' => $ip, 'via' => "MX {$x['target']}", 'terceiro' => false, 'so_mx' => true];
         }
     }
 
@@ -130,6 +156,10 @@ function dominio_proposta(string $alvo): array
             }
             continue;
         }
+        // Todas as origens desta rede (pode aparecer no SPF próprio, num serviço de terceiros e no MX)
+        $origens   = array_values(array_filter($brutas, fn ($x) => ($rx = ip_parse((string)$x['rede'])) && $rx['cidr'] === $r['cidr']));
+        $deTerceiro = !array_filter($origens, fn ($x) => empty($x['terceiro']));
+        $soMx       = !array_filter($origens, fn ($x) => empty($x['so_mx']));
         $l = ['cidr' => $r['cidr'], 'via' => $b['via'], 'ptr' => '', 'estado' => 'ok', 'detalhe' => '', 'escolher' => true, 'ips' => ip_count($r)];
 
         if ($why = ip_reserved_match($r)) {
@@ -138,12 +168,16 @@ function dominio_proposta(string $alvo): array
             [$l['estado'], $l['detalhe']] = ['fornecedor', "Pertence a {$pv['name']}: fornecedor de email partilhado, nunca bloqueado."];
         } elseif ($r['prefix'] < $min) {
             [$l['estado'], $l['detalhe']] = ['grande', "Rede demasiado grande (o limite é /{$min}, em Definições)."];
-        } elseif ($p = find_protected_containing($db, $r)) {
+        } elseif (($p = find_protected_containing($db, $r)) && $p['origem'] !== 'remocao') {
             [$l['estado'], $l['detalhe']] = ['protegido', "Dentro do intervalo protegido {$p['cidr']}."];
         } elseif ($c = find_covering_active($db, $r)) {
             [$l['estado'], $l['detalhe']] = ['bloqueado', "Já bloqueado pela entrada {$c['cidr']}."];
         } else {
             $avisos = [];
+            if ($p) {
+                $avisos[] = "Tem uma exceção por pedido de remoção ({$p['cidr']}): ao bloquear, a exceção é retirada.";
+                $l['escolher'] = false;
+            }
             if ($pd = fornecedores_dentro($db, $r)) {
                 $avisos[] = 'Inclui ' . count($pd) . ' ' . (count($pd) === 1 ? 'rede' : 'redes') . ' de ' . implode(', ', array_unique(array_column($pd, 'name'))) . ' (ficam de fora).';
             }
@@ -157,6 +191,16 @@ function dominio_proposta(string $alvo): array
             }
             if ($r['prefix'] < 24) {
                 $avisos[] = 'Rede com ' . fmt_num(ip_count($r)) . ' endereços.';
+                $l['escolher'] = false;
+            }
+            if ($deTerceiro) {
+                $servicos = implode(', ', array_unique(array_map(fn ($x) => preg_replace('/^SPF (via |a:|mx \()|\)$/', '', $x['via']), $origens)));
+                $avisos[] = "Rede de um serviço de envio de terceiros ({$servicos}): pode ser partilhada por muitos clientes. Se for um serviço legítimo, acrescente-o em Fornecedores.";
+                $l['escolher'] = false;
+            }
+            if ($soMx) {
+                $avisos[] = 'Servidor de receção (MX), não está no SPF: só bloqueie se também enviar o spam.';
+                $l['escolher'] = false;
             }
             $prov = null;
             if ($r['prefix'] === 32 && microtime(true) - $ptrInicio < 12) {

@@ -49,7 +49,8 @@ function proteger_servidores_proprios(PDO $db, array $servidores, string $rede):
 
 /**
  * Acrescenta entradas com todas as verificações.
- * $items: lista de ['token' => IP ou rede, 'motivo' => texto, 'expira' => data ou null]
+ * $items: lista de ['token' => IP ou rede, 'motivo' => texto, 'expira' => data ou null,
+ *         'origem' => texto, 'forcar_fornecedor' => bool (bloqueia mesmo com nome reverso de fornecedor confirmado)]
  * Com $confirm, os avisos (redes grandes, fornecedores partilhados, protegidos incluídos)
  * não impedem o bloqueio.
  * Devolve ['added' => [], 'errors' => [], 'failed' => [], 'pending' => [], 'warnings' => []].
@@ -89,9 +90,17 @@ function entries_add(PDO $db, array $items, bool $confirm): array
             continue;
         }
         if ($p = find_protected_containing($db, $r)) {
-            $out['errors'][] = "«{$r['cidr']}» está dentro do intervalo protegido {$p['cidr']}" . ($p['description'] !== '' ? " ({$p['description']})" : '') . ', por isso nunca seria bloqueado.';
-            $out['failed'][] = $tok;
-            continue;
+            if ($p['origem'] !== 'remocao') {
+                $out['errors'][] = "«{$r['cidr']}» está dentro do intervalo protegido {$p['cidr']}" . ($p['description'] !== '' ? " ({$p['description']})" : '') . ', por isso nunca seria bloqueado.';
+                $out['failed'][] = $tok;
+                continue;
+            }
+            // Exceção criada ao aprovar um pedido de remoção: voltar a bloquear retira-a, depois de confirmar
+            if (!$confirm) {
+                $out['warnings'][] = "«{$r['cidr']}» tem uma exceção por pedido de remoção ({$p['cidr']}: {$p['description']}). Ao confirmar, a exceção é retirada e volta a ser bloqueado.";
+                $out['pending'][] = $r['cidr'];
+                continue;
+            }
         }
         if ($r['prefix'] === 32 && microtime(true) - $ptrStart < 30 && ($proprio = ip_servidor_proprio($r['cidr']))) {
             $out['errors'][] = "«{$r['cidr']}» é um servidor próprio ({$proprio}) e nunca é bloqueado. Acrescente-o em Protegidos.";
@@ -105,8 +114,8 @@ function entries_add(PDO $db, array $items, bool $confirm): array
         }
         $inside = find_protected_inside($db, $r);
         $pvDentro = fornecedores_dentro($db, $r);
-        if ($c = find_covering_active($db, $r)) {
-            $out['errors'][] = "«{$r['cidr']}» já está bloqueado pela entrada {$c['cidr']}.";
+        if ($c = find_covering_active($db, $r, 0, $expires)) {
+            $out['errors'][] = "«{$r['cidr']}» já está bloqueado pela entrada {$c['cidr']}" . ($c['expires_at'] ? ' (até ' . fmt_dt($c['expires_at']) . ')' : '') . '.';
             continue;
         }
         // Rede que inclui servidores próprios (nós que consultam a lista): ao confirmar, ficam protegidos
@@ -116,6 +125,22 @@ function entries_add(PDO $db, array $items, bool $confirm): array
             $out['warnings'][] = "«{$r['cidr']}» inclui servidores próprios: {$lista}. Ao confirmar, ficam em Protegidos e de fora do bloqueio.";
             $out['pending'][] = $r['cidr'];
             continue;
+        }
+        // Nome reverso de um fornecedor partilhado, confirmado nos dois sentidos (caso Apple: servidores fora
+        // das redes do SPF): nunca é bloqueado, nem com confirmação, salvo pedido explícito (forcar_fornecedor)
+        $ptrVisto = false;
+        $ptr = null;
+        $prov = null;
+        if ($r['prefix'] === 32 && $ptrChecks < 25 && microtime(true) - $ptrStart <= $ptrBudget) {
+            $ptrChecks++;
+            $ptrVisto = true;
+            $ptr  = ip_ptr($r['cidr']);
+            $prov = ptr_provider($ptr);
+            if ($prov && ptr_confirmado($r['cidr'], (string)$ptr) && empty($it['forcar_fornecedor'])) {
+                $out['errors'][] = "«{$r['cidr']}» é um servidor de {$prov} ({$ptr}, confirmado nos dois sentidos): fornecedor partilhado, não é bloqueado. Bloqueá-lo afetaria todos os remetentes desse fornecedor.";
+                $out['failed'][] = $tok;
+                continue;
+            }
         }
         if (!$confirm) {
             if ($inside) {
@@ -136,15 +161,13 @@ function entries_add(PDO $db, array $items, bool $confirm): array
                 continue;
             }
             if ($r['prefix'] === 32) {
-                if ($ptrChecks >= 25 || microtime(true) - $ptrStart > $ptrBudget) {
+                if (!$ptrVisto) {
                     $out['warnings'][] = "«{$r['cidr']}»: não houve tempo para verificar a que fornecedor pertence.";
                     $out['pending'][] = $r['cidr'];
                     continue;
                 }
-                $ptrChecks++;
-                $ptr = ip_ptr($r['cidr']);
-                if ($prov = ptr_provider($ptr)) {
-                    $out['warnings'][] = "«{$r['cidr']}» pertence a {$prov} ({$ptr}). Bloqueá-lo afeta todos os remetentes desse fornecedor.";
+                if ($prov) {
+                    $out['warnings'][] = "«{$r['cidr']}»: o nome reverso diz {$prov} ({$ptr}), mas não aponta de volta para este IP (pode ser falso). Bloqueá-lo afetaria todos os remetentes desse fornecedor, se for verdadeiro.";
                     $out['pending'][] = $r['cidr'];
                     continue;
                 }
@@ -160,6 +183,9 @@ function entries_add(PDO $db, array $items, bool $confirm): array
                 flash('warn', "«{$r['cidr']}»: " . count($proprios) . ' ' . (count($proprios) === 1 ? 'servidor próprio ficou' : 'servidores próprios ficaram')
                     . ' em Protegidos e de fora do bloqueio: ' . implode(', ', array_map(fn ($ip, $n) => "{$ip} ({$n})", array_keys($proprios), $proprios)) . '.');
             }
+        }
+        if (find_protected_containing($db, $r) !== null) {
+            excecoes_remocao_retirar($db, $r, "voltou a ser bloqueado ({$r['cidr']})");
         }
         $ins->execute([$r['cidr'], $r['start'], $r['end'], $motivo, now(), username(), $expires, (string)($it['origem'] ?? '')]);
         log_history('entrada_adicionada', $r['cidr'], $motivo . ($expires ? ' (expira em ' . fmt_dt($expires) . ')' : ''));

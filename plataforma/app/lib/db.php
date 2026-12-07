@@ -25,7 +25,34 @@ function db(): PDO
     return $pdo;
 }
 
+/**
+ * Versão do esquema da base de dados (PRAGMA user_version). Incrementar sempre que db_migrar_esquema()
+ * mudar (tabelas, colunas, índices ou definições novas): as migrações só correm quando a base de dados
+ * está numa versão anterior, e correm uma só vez, dentro de uma transação exclusiva.
+ */
+const DB_ESQUEMA = 1;
+
 function db_migrate(PDO $pdo): void
+{
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < DB_ESQUEMA) {
+        // BEGIN IMMEDIATE: dois pedidos em simultâneo não aplicam a mesma migração duas vezes
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < DB_ESQUEMA) {
+                db_migrar_esquema($pdo);
+                db_migrate_1_5($pdo);
+                $pdo->exec('PRAGMA user_version = ' . DB_ESQUEMA);
+            }
+            $pdo->exec('COMMIT');
+        } catch (Throwable $e) {
+            $pdo->exec('ROLLBACK');
+            throw $e;
+        }
+    }
+    segredos_migrar($pdo); // v2.7: cifra os segredos ainda em texto simples (só escreve se houver algum)
+}
+
+function db_migrar_esquema(PDO $pdo): void
 {
     $pdo->exec("
         CREATE TABLE IF NOT EXISTS settings (
@@ -208,10 +235,22 @@ function db_migrate(PDO $pdo): void
     }
 
     // v2.7: verificação em dois passos (TOTP); a chave fica cifrada (segredos.php)
+    // (cada coluna verificada à parte: uma migração interrompida a meio não fica sem conserto)
     if (!in_array('totp_secret', $cols, true)) {
         $pdo->exec("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''");
+    }
+    if (!in_array('totp_ativo', $cols, true)) {
         $pdo->exec('ALTER TABLE users ADD COLUMN totp_ativo INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!in_array('totp_ultimo', $cols, true)) {
         $pdo->exec('ALTER TABLE users ADD COLUMN totp_ultimo INTEGER NOT NULL DEFAULT 0');
+    }
+
+    // v2.10: origem dos intervalos protegidos: «manual» ou «remocao» (exceção criada ao aprovar um pedido de remoção)
+    $colsP = array_column($pdo->query('PRAGMA table_info(protected)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('origem', $colsP, true)) {
+        $pdo->exec("ALTER TABLE protected ADD COLUMN origem TEXT NOT NULL DEFAULT 'manual'");
+        $pdo->exec("UPDATE protected SET origem = 'remocao' WHERE description LIKE 'Remoção pedida por %'");
     }
 
     // v2.6: tentativas de início de sessão também por utilizador
@@ -240,6 +279,7 @@ function db_migrate(PDO $pdo): void
         'zone_change_seq'      => '0',
         'zone_built_seq'       => '0',
         'cron_last_run'        => '',
+        'cron_cli_em'          => '',    // v2.10: última execução pela tarefa cron (linha de comandos)
         'txt_contact'          => '',
         'dns_health'           => '',
         'github_repo'          => 'naoavr/dnsbl',
@@ -281,9 +321,6 @@ function db_migrate(PDO $pdo): void
     foreach ($defaults as $k => $v) {
         $st->execute([$k, $v]);
     }
-
-    db_migrate_1_5($pdo);
-    segredos_migrar($pdo); // v2.7: cifra os segredos ainda em texto simples
 }
 
 /**

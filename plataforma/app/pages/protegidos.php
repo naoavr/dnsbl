@@ -25,9 +25,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'A descrição pode ter no máximo 120 caracteres.';
         }
         if (!$errors) {
-            $st = $db->prepare('SELECT COUNT(*) FROM protected WHERE cidr = ?');
+            $st = $db->prepare('SELECT origem FROM protected WHERE cidr = ?');
             $st->execute([$r['cidr']]);
-            if ((int)$st->fetchColumn() > 0) {
+            $jaExiste = $st->fetchColumn();
+            if ($jaExiste === 'remocao') {
+                // Era uma exceção por pedido de remoção: passa a proteção manual (permanente)
+                $db->prepare("UPDATE protected SET origem = 'manual', description = ?, created_at = ?, created_by = ? WHERE cidr = ?")
+                   ->execute([$form['descricao'], now(), username(), $r['cidr']]);
+                log_history('protegido_adicionado', $r['cidr'], $form['descricao'] . ' (era exceção por pedido de remoção)');
+                flash('success', "{$r['cidr']} passou a proteção manual: deixa de ser retirado se voltar a ser bloqueado.");
+                redirect(url('protegidos'));
+            } elseif ($jaExiste !== false) {
                 $errors[] = "{$r['cidr']} já está protegido.";
             }
         }
@@ -95,7 +103,7 @@ $rows = $db->query('SELECT * FROM protected ORDER BY ip_start')->fetchAll();
                 <?php foreach ($rows as $p): ?>
                     <tr>
                         <td class="mono nowrap"><?= h($p['cidr']) ?></td>
-                        <td class="cell-wrap"><?= h($p['description']) ?></td>
+                        <td class="cell-wrap"><?= h($p['description']) ?><?php if (($p['origem'] ?? 'manual') === 'remocao'): ?> <span class="badge badge-neutral" title="Criada ao aprovar um pedido de remoção. É retirada se o IP voltar a ser bloqueado.">Pedido de remoção</span><?php endif; ?></td>
                         <td class="nowrap"><?= h(fmt_dt($p['created_at'])) ?><div class="muted small"><?= h($p['created_by']) ?></div></td>
                         <td class="right">
                             <form method="post" action="<?= h(url('protegidos')) ?>" class="inline" data-confirm="Retirar a proteção de <?= h($p['cidr']) ?>? Entradas que o incluam passam a bloqueá-lo.">

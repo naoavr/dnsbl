@@ -3,12 +3,13 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v2.9 — tarefas automáticas
+ * DNSBL v2.10 — tarefas automáticas
  * Correm sozinhas, no máximo uma vez por minuto, quando:
  *  - os servidores DNS descarregam a zona (exportar.php, de minuto a minuto);
  *  - alguém usa o backoffice;
- *  - (opcional) uma tarefa cron chama bin/dnsbl-cron.php.
- * Não é preciso cron nem acesso root.
+ *  - a tarefa cron chama bin/dnsbl-cron.php (instalada pelo instalador em /etc/cron.d/dnsbl).
+ * A zona e a verificação DNS correm em qualquer destes casos; as denúncias, os fornecedores,
+ * os dados de origem e os alertas por email só correm pela tarefa cron.
  */
 
 function run_periodic_tasks(bool $force = false): array
@@ -130,17 +131,20 @@ function run_periodic_tasks(bool $force = false): array
             $out['messages'][] = 'Cópia diária criada: ' . basename($f);
         }
 
-        // Alertas por email (cada situação só gera um email)
-        try {
-            alertas_verificar();
-        } catch (Throwable $e) {
-            $out['messages'][] = 'Erro nos alertas: ' . $e->getMessage();
-        }
-
         $out['ran'] = true;
     } finally {
         flock($lock, LOCK_UN);
         fclose($lock);
+    }
+
+    // Alertas por email: só na linha de comandos e fora do bloqueio das tarefas (com bloqueio próprio),
+    // para que um servidor SMTP lento nunca atrase a geração da zona nem os pedidos web
+    if (PHP_SAPI === 'cli') {
+        try {
+            alertas_correr();
+        } catch (Throwable $e) {
+            $out['messages'][] = 'Erro nos alertas: ' . $e->getMessage();
+        }
     }
     return $out;
 }

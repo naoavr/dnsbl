@@ -38,13 +38,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errs[] = 'Para ativar os alertas preencha o servidor SMTP, o remetente e os destinatários.';
         }
         if (!$errs) {
+            // A palavra-passe guardada só serve para o servidor e utilizador onde foi escrita: se mudarem,
+            // é apagada (salvo se vier uma nova), para nunca ser enviada a outro servidor
+            $mudou = false;
+            foreach (['smtp_host', 'smtp_port', 'smtp_seguranca', 'smtp_user'] as $k) {
+                $mudou = $mudou || setting($k) !== $v[$k];
+            }
             foreach ($v as $k => $x) {
                 setting_set($k, $x);
             }
+            $novaPass = (string)($_POST['smtp_pass'] ?? '');
             if (!empty($_POST['remover_pass'])) {
                 setting_set('smtp_pass', '');
-            } elseif ((string)($_POST['smtp_pass'] ?? '') !== '') {
-                setting_set('smtp_pass', (string)$_POST['smtp_pass']);
+            } elseif ($novaPass !== '') {
+                setting_set('smtp_pass', $novaPass);
+            } elseif ($mudou && setting('smtp_pass') !== '') {
+                setting_set('smtp_pass', '');
+                flash('warn', 'O servidor, a porta, a segurança ou o utilizador SMTP mudaram: a palavra-passe guardada foi apagada. Escreva-a de novo, se for precisa.');
             }
             log_history('definicoes_alteradas', 'alertas', ($v['alertas_ativos'] === '1' ? 'ativos' : 'inativos') . '; SMTP ' . ($v['smtp_host'] ?: '—'));
             flash('success', 'Configuração dos alertas guardada.');
@@ -55,7 +65,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($acao === 'teste') {
         if (!alertas_configurados()) {
             flash('error', 'Preencha e guarde primeiro o servidor SMTP, o remetente e os destinatários.');
-        } elseif (alerta_enviar('Email de teste', "Este é um email de teste enviado a pedido de " . username() . ".\nSe o recebeu, os alertas da DNSBL estão bem configurados.")) {
+        } elseif (alerta_enviar('Email de teste', "Este é um email de teste enviado a pedido de " . username() . ".\nSe o recebeu, os alertas da DNSBL estão bem configurados.", true)) {
             flash('success', 'Email de teste enviado para ' . implode(', ', alertas_destinatarios()) . '.');
         } else {
             $h = db()->query("SELECT details FROM history WHERE action = 'alerta_falhou' ORDER BY id DESC LIMIT 1")->fetchColumn();

@@ -79,9 +79,10 @@ $sslCert = $sslEst['certificado'] ?? null;
 <?php if (!$cron['ok']): ?>
 <div class="alert alert-warn">
     <?= $cron['last'] === ''
-        ? 'As tarefas automáticas ainda não correram.'
-        : 'As tarefas automáticas não correm desde ' . h(fmt_dt($cron['last'])) . '.' ?>
-    Correm sozinhas quando os servidores DNS sincronizam a zona. Se os servidores DNS ainda não estão a sincronizar, isto é normal.
+        ? 'A tarefa cron (<code>bin/dnsbl-cron.php</code>) ainda não correu.'
+        : 'A tarefa cron (<code>bin/dnsbl-cron.php</code>) não corre desde ' . h(fmt_dt($cron['last'])) . '.' ?>
+    Sem ela, as denúncias por email, a atualização dos fornecedores e os alertas por email ficam parados (a zona continua a ser gerada quando se usa o backoffice).
+    Confirme <code>/etc/cron.d/dnsbl</code> e o serviço cron no servidor.
 </div>
 <?php endif; ?>
 <?php if (segredos_chave() === null): ?>

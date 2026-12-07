@@ -52,6 +52,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errs[] = 'Indique o domínio de onde se lê o SPF, por exemplo _spf.exemplo.com ou exemplo.com.';
         }
         if (!$errs) {
+            $st = $db->prepare('SELECT 1 FROM providers WHERE spf_domain = ?');
+            $st->execute([$dom]);
+            if ($st->fetchColumn()) {
+                $errs[] = 'Já existe um fornecedor com esse domínio.';
+            }
+        }
+        if (!$errs) {
             try {
                 $db->prepare('INSERT INTO providers (name, spf_domain) VALUES (?, ?)')->execute([$nome, $dom]);
                 $p = ['id' => (int)$db->lastInsertId(), 'spf_domain' => $dom];
@@ -62,8 +69,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 log_history('fornecedores_atualizados', $nome, "Fornecedor acrescentado ({$n} redes)");
                 flash('success', "{$nome} acrescentado com {$n} redes protegidas.");
                 redirect(url('fornecedores'));
-            } catch (PDOException $e) {
-                $errs[] = 'Já existe um fornecedor com esse domínio.';
             } catch (Throwable $e) {
                 $db->prepare('UPDATE providers SET error = ? WHERE spf_domain = ?')->execute([$e->getMessage(), $dom]);
                 flash('warn', "{$nome} acrescentado, mas: " . $e->getMessage());
@@ -134,7 +139,7 @@ $total = (int)$db->query('SELECT COUNT(*) FROM provider_ranges pr JOIN providers
             <header class="card-head"><div><h2>Como funciona</h2></div></header>
             <div class="card-body">
                 <p class="muted small">As redes de envio de cada fornecedor são lidas do registo SPF que ele próprio publica e atualizadas uma vez por dia. Um IP destas redes nunca é publicado na zona: não pode ser bloqueado, e uma rede bloqueada que o inclua deixa-o de fora.</p>
-                <p class="muted small">Se a leitura falhar, as redes anteriores mantêm-se.</p>
+                <p class="muted small">Se alguma consulta do SPF falhar, a atualização é cancelada e as redes anteriores mantêm-se. Uma leitura automática que reduza muito as redes também fica suspensa até «Atualizar agora».</p>
             </div>
         </section>
     </div>

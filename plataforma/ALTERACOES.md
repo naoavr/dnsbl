@@ -1,5 +1,36 @@
 # DNSBL — Alterações
 
+## v2.10
+
+Correções de funcionamento e de segurança (revisão de 7 de dezembro). Para atualizar o agente SSL e os serviços, volte a correr o instalador (`install.sh`, v2.18) no servidor.
+
+- **Agente SSL (v1.3):** as operações na pasta de troca `data/ssl` passam a ser feitas com a identidade do utilizador do PHP, e não como root. Uma ligação simbólica posta nessa pasta já não consegue levar o agente a escrever ou apagar ficheiros do sistema. Um FIFO ou uma pasta no lugar de `pedido.json` são recusados sem prender o agente.
+- **Instalador (v2.18):** a cópia do código e da configuração é feita como o utilizador do PHP, e as ligações simbólicas na pasta da zona são retiradas, sem as seguir. A zona fica em `zona/dnsbl.zone`. O instalador mantém os servidores de nomes e o email SOA de Definições ao reinstalar, e confirma que a atualização do código ficou completa.
+- **Início de sessão:** o passo do código TOTP é cancelado com 10 falhas do mesmo utilizador (de qualquer IP), ou se a palavra-passe ou a verificação em dois passos mudarem entretanto. Desativar ou ativar um utilizador termina as sessões abertas.
+- **Base de dados:** as migrações correm uma só vez por versão do esquema (`PRAGMA user_version`), dentro de uma transação exclusiva. Dois pedidos em simultâneo já não dão o erro «duplicate column».
+- **«Já bloqueado» considera a expiração:** um bloqueio permanente (ou mais longo) já não é recusado por existir outro que expira antes.
+- **Fornecedores:** se alguma consulta do SPF falhar (tempo esgotado, SERVFAIL) ou se for atingido o limite de consultas, a atualização é cancelada e as redes anteriores mantêm-se. Antes, o fornecedor podia ficar só com parte das redes. Uma leitura automática que reduza os endereços protegidos para menos de 70 % fica suspensa até «Atualizar agora». «Acrescentar fornecedor» só diz «já existe» quando já existe.
+- **Por domínio:** as redes de serviços de envio de terceiros (vindas de um `include:` para outro domínio), as redes maiores que /24 e os servidores só MX vêm desmarcadas, com aviso.
+- **Nome reverso de fornecedor:** um IP cujo nome reverso é de um fornecedor partilhado e aponta de volta para o mesmo IP (por exemplo, servidores da Apple fora do SPF do iCloud) não é bloqueado, nem com confirmação. Nas Denúncias aparece um aviso, e o Bloquear só ignora os avisos com «Bloquear mesmo assim».
+- **Denúncias:**
+  - O IP é lido do cabeçalho Received do nosso servidor sem confundir o HELO (que quem envia escolhe) com o IP real, nos formatos do Exim (também com a porta) e do Postfix.
+  - IPv6 fica registado como tal.
+  - Um Received nosso sem IP reconhecível dá «Não processada», em vez de seguir para cabeçalhos que podem ser forjados.
+  - As linhas longas do POP3 já não dessincronizam a leitura.
+  - Uma expiração inválida é recusada.
+- **Exceções por pedido de remoção:** passam a estar marcadas em Protegidos («Pedido de remoção») e são retiradas, depois de confirmar, quando o IP volta a ser bloqueado. Deixam de contar como servidores internos nas Denúncias.
+- **Alertas por email:**
+  - Só a tarefa cron envia alertas, fora do bloqueio das outras tarefas: um servidor SMTP lento já não atrasa a zona nem os pedidos web.
+  - Cada envio tem um prazo total de 25 segundos. Depois de uma falha, os alertas ficam 15 minutos em pausa, e só a primeira falha vai para o Histórico.
+  - Os pedidos de remoção chegam num resumo, no máximo uma vez por hora.
+- **Palavras-passe SMTP e POP3:** mudar o servidor, a porta, a segurança ou o utilizador apaga a palavra-passe guardada (salvo se escrever uma nova), para não ser enviada a outro servidor. As Denúncias ganham «Remover a palavra-passe guardada».
+- **Verificação dos servidores DNS:**
+  - Cada consulta tem 3 tentativas.
+  - Se o nome do servidor não resolver, é usado o IP da verificação anterior.
+  - Uma falha só conta como «Sem serviço» (Histórico e alerta) à 3.ª verificação seguida; até lá o estado é «Instável».
+  - As mensagens dizem o que falhou.
+- **Tarefa cron:** o Painel avisa quando `bin/dnsbl-cron.php` deixa de correr. Antes, as tarefas que correm ao usar o backoffice escondiam um cron parado, e as denúncias, os fornecedores e os alertas ficavam parados sem aviso.
+
 ## v2.9
 
 - **Sistema no canto superior direito:** Definições, Utilizadores, Alertas, Certificado SSL, Cópias e Atualizações saem da barra lateral e passam para o menu «Definições» no topo, ao lado do utilizador (no telemóvel, o ícone da roda dentada). A página atual fica destacada no menu.
