@@ -100,7 +100,10 @@ function ip_ptr(string $ip): ?string
 function nome_servidor_proprio(string $host): bool
 {
     $host = strtolower(rtrim($host, '.'));
-    foreach (preg_split('/[\s,;]+/', strtolower(setting('den_servidores'))) as $p) {
+    // Padrões gravados antes da v2.11 sem validação: os demasiado largos («*», «*.pt») são ignorados
+    $erro = null;
+    $pads = servidores_padroes_validar(setting('den_servidores'), $erro);
+    foreach ($pads === null ? array_filter(preg_split('/[\s,;]+/', strtolower(setting('den_servidores'))), fn ($x) => servidores_padroes_validar($x) !== null) : explode(' ', $pads) as $p) {
         if ($p !== '' && fnmatch($p, $host)) {
             return true;
         }
@@ -174,8 +177,31 @@ function ptr_provider(?string $ptr): ?string
         'mail.ru'               => 'Mail.ru',
         'yandex.net'            => 'Yandex',
         'protonmail.ch'         => 'Proton',
+        'messagingengine.com'   => 'Fastmail',
+        'mtasv.net'             => 'Postmark',
+        'mailjet.com'           => 'Mailjet',
+        'exacttarget.com'       => 'Salesforce Marketing Cloud',
+        'sapo.pt'               => 'SAPO / MEO',
         'ovh.net'               => null, // genérico de alojamento: não assinalar
     ];
+    // Sufixos guardados em cada fornecedor (Fornecedores → «Sufixo do nome reverso»)
+    static $daTabela = null;
+    if ($daTabela === null) {
+        $daTabela = [];
+        try {
+            foreach (db()->query("SELECT name, ptr_suffix FROM providers WHERE active = 1 AND ptr_suffix <> ''") as $row) {
+                foreach (preg_split('/\s+/', strtolower(trim($row['ptr_suffix']))) as $suf) {
+                    if ($suf !== '') {
+                        $daTabela[$suf] = $row['name'];
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            $daTabela = [];
+        }
+    }
+    $providers = $daTabela + $providers;
+    $ptr = strtolower(rtrim($ptr, '.'));
     foreach ($providers as $suffix => $name) {
         if ($name === null) {
             continue;
@@ -193,6 +219,32 @@ function find_protected(PDO $db, array $r): ?array
     $st = $db->prepare('SELECT * FROM protected WHERE ip_start <= :e AND ip_end >= :s ORDER BY ip_start LIMIT 1');
     $st->execute([':s' => $r['start'], ':e' => $r['end']]);
     return $st->fetch() ?: null;
+}
+
+/**
+ * Valida e normaliza os padrões dos servidores próprios (den_servidores), usados em Protegidos e nas Denúncias.
+ * Cada padrão é um nome ou «*.domínio», com pelo menos dois rótulos fixos (recusa «*», «*.pt», «*.com.pt»).
+ * Devolve o texto normalizado (minúsculas, separado por espaços) ou null com $erro preenchido.
+ */
+function servidores_padroes_validar(string $texto, ?string &$erro = null): ?string
+{
+    $pads = array_values(array_filter(preg_split('/[\s,;]+/', strtolower(trim($texto)))));
+    if (!$pads) {
+        $erro = 'Indique um ou mais nomes, separados por espaços (ex.: *.3rhost.pt).';
+        return null;
+    }
+    foreach ($pads as $p) {
+        if (!preg_match('/^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/', $p)) {
+            $erro = "«{$p}» não é válido: use um nome (mail.3rhost.pt) ou *.domínio (*.3rhost.pt).";
+            return null;
+        }
+        $fixo = preg_replace('/^\*\./', '', $p);
+        if ($fixo !== $p && (substr_count($fixo, '.') < 1 || preg_match('/^(com|org|net|gov|edu|co|ac|nome|publ)\.[a-z]{2}$/', $fixo))) {
+            $erro = "«{$p}» é demasiado largo: abrangeria servidores de outras entidades.";
+            return null;
+        }
+    }
+    return implode(' ', array_unique($pads));
 }
 
 /**

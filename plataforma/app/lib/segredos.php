@@ -30,9 +30,16 @@ function segredos_chave(): ?string
     }
     $f = segredos_ficheiro();
     if (!is_file($f)) {
+        // Já há segredos cifrados: a chave original desapareceu. Criar outra deixava-os ilegíveis para sempre
+        // e cifrava os novos com a chave errada; fica sem chave até o ficheiro original ser reposto (o Painel avisa)
+        if (segredos_ha_cifrados()) {
+            return null;
+        }
         $nova = base64_encode(random_bytes(32));
         $tmp  = $f . '.' . bin2hex(random_bytes(4)) . '.tmp';
+        $antes = umask(0077); // o ficheiro nasce 0600: a chave nunca fica legível por outros, nem por um instante
         $fh   = @fopen($tmp, 'x');
+        umask($antes);
         if ($fh === false) {
             return null; // config/ sem permissão de escrita
         }
@@ -53,6 +60,22 @@ function segredos_chave(): ?string
     return $chave = $bin;
 }
 
+/** Há valores cifrados na base de dados (definições ou chaves TOTP)? */
+function segredos_ha_cifrados(): bool
+{
+    try {
+        return (int)db()->query("SELECT (SELECT COUNT(*) FROM settings WHERE value LIKE 'enc:%') + (SELECT COUNT(*) FROM users WHERE totp_secret LIKE 'enc:%')")->fetchColumn() > 0;
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/** A chave falta e há segredos cifrados com ela (base de dados reposta ou movida sem config/segredos.key)? */
+function segredos_chave_em_falta(): bool
+{
+    return !is_file(segredos_ficheiro()) && segredos_ha_cifrados();
+}
+
 function segredo_cifrado(string $v): bool
 {
     return str_starts_with($v, 'enc:v1:') || str_starts_with($v, 'enc:g1:');
@@ -65,8 +88,18 @@ function segredo_cifrar(string $texto): string
     }
     $k = segredos_chave();
     if ($k === null) {
-        return $texto; // sem chave: fica como estava (o Painel avisa)
+        if (segredos_chave_em_falta()) {
+            // Não grava segredos novos em claro enquanto a chave original não for reposta
+            throw new RuntimeException('Falta o ficheiro config/segredos.key (a chave dos segredos já guardados). Reponha o ficheiro original antes de guardar palavras-passe.');
+        }
+        return $texto; // sem chave (config/ sem permissão de escrita): fica como estava (o Painel avisa)
     }
+    return segredo_cifrar_com($texto, $k);
+}
+
+/** Cifra com uma chave dada (usado também por bin/rodar-chave.php). */
+function segredo_cifrar_com(string $texto, string $k): string
+{
     if (function_exists('sodium_crypto_secretbox')) {
         $n = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
         return 'enc:v1:' . base64_encode($n . sodium_crypto_secretbox($texto, $n, $k));

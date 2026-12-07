@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install.sh — instalador do servidor DNSBL (v2.18)
+# install.sh — instalador do servidor DNSBL (v2.19)
 # Instala TUDO numa só VM/container: o site de gestão (backoffice) e o
 # servidor DNS da lista (rbldnsd), ambos no mesmo nome, ex.: dnsbl.3rhost.pt
 #
@@ -9,7 +9,7 @@
 #
 # O que faz:
 #   1. instala nginx, PHP-FPM (com SQLite e zip), rbldnsd e ferramentas
-#   2. instala a plataforma DNSBL v1.5 (incluída neste script)
+#   2. instala a plataforma DNSBL (a versão incluída neste script)
 #   3. cria o administrador e configura a zona
 #   4. o backoffice escreve a zona diretamente para o rbldnsd (sem sincronização)
 #   5. configura o rbldnsd para responder à lista E ao endereço do site
@@ -28,7 +28,7 @@
 # =============================================================================
 set -u
 
-VERSAO="2.18"
+VERSAO="2.19"
 DOMINIO=""
 NS_NOME=""
 IP_PUBLICO=""
@@ -108,11 +108,16 @@ if [ "$MODO" = "remover" ]; then
     systemctl disable --now dnsbl-ssl.path dnsbl-ssl-estado.timer >/dev/null 2>&1
     rm -f "$UNIT_DNS" "$CRON" /etc/nginx/sites-enabled/dnsbl.conf /etc/nginx/sites-available/dnsbl.conf /etc/nginx/conf.d/dnsbl.conf \
           /etc/systemd/system/dnsbl-ssl.path /etc/systemd/system/dnsbl-ssl.service \
-          /etc/systemd/system/dnsbl-ssl-estado.service /etc/systemd/system/dnsbl-ssl-estado.timer "$AGENTE"
+          /etc/systemd/system/dnsbl-ssl-estado.service /etc/systemd/system/dnsbl-ssl-estado.timer "$AGENTE" \
+          /etc/logrotate.d/dnsbl /usr/local/sbin/rbldnsd-dnsbl /etc/php/*/fpm/conf.d/99-dnsbl.ini /etc/php.d/99-dnsbl.ini
+    # O certbot guardou o gancho de renovação a apontar para o agente: sem isto, cada renovação terminava com erro
+    for F in /etc/letsencrypt/renewal/*.conf; do
+        [ -f "$F" ] && grep -q 'ssl-agente.php' "$F" && sed -i '/ssl-agente\.php/d' "$F"
+    done
     systemctl daemon-reload >/dev/null 2>&1
     systemctl reload nginx >/dev/null 2>&1
-    ok "Serviço DNS, cron e configuração do nginx removidos"
-    aviso "Mantidos: $DIR_SITE (código e base de dados), $DIR_DNS, /etc/dnsbl e /etc/letsencrypt (certificados) e os pacotes."
+    ok "Serviço DNS, cron, configuração do nginx, agente SSL e gancho do certbot removidos"
+    aviso "Mantidos: $DIR_SITE (código e base de dados), $DIR_DNS, /etc/dnsbl e /etc/letsencrypt (certificados), /etc/dnsbl-instalacao.conf, /var/lib/dnsbl-acme, /var/log/dnsbl-ssl.log e os pacotes."
     exit 0
 fi
 
@@ -231,8 +236,13 @@ passo "A compilar o rbldnsd (com as correções da DNSBL)"
 #     Let's Encrypt de emitir certificados para nomes da zona;
 #  2. nomes intermédios (ex.: 127.dnsbl.3rhost.pt): o original responde «não existe»,
 #     e os resolvers com minimização de consultas (Cloudflare, Google, unbound…)
-#     concluem que nenhum IP abaixo existe — a lista deixava de funcionar através deles.
-# Ver (instalador/rbldnsd/rbldnsd-dnsbl.patch no repositório).
+#     concluem que nenhum IP abaixo existe — a lista deixava de funcionar através deles;
+#  3. recarga: deteta também a troca do ficheiro (inode e nanossegundos), para não perder
+#     duas gerações da zona no mesmo segundo com o mesmo tamanho;
+#  4. se o ficheiro da zona não se conseguir abrir numa recarga, continua a servir os dados
+#     anteriores em vez de responder SERVFAIL a toda a zona;
+#  5. o tipo 256 (URI, RFC 7553) já não é recusado como ZXFR.
+# Origem: github.com/spamhaus/rbldnsd (master 6a5daee, 20/01/2021) + instalador/rbldnsd/rbldnsd-dnsbl.patch.
 if [ "$FAMILIA" = "rhel" ]; then
     instalar_pacotes gcc make zlib-devel tar || erro "Falhou a instalação do compilador."
 else
@@ -243,6 +253,9 @@ sed -n '/^__RBLDNSD_INICIO__$/,/^__RBLDNSD_FIM__$/p' "$0" | sed '1d;$d' | base64
     || erro "O código-fonte do rbldnsd incluído no instalador está danificado."
 SRC="$(find "$TMPB" -maxdepth 1 -type d -name 'rbldnsd*' | head -n 1)"
 ( cd "$SRC" && ./configure >/dev/null 2>&1 && make >/dev/null 2>&1 ) || erro "A compilação do rbldnsd falhou (ver $SRC)."
+# Só se reinicia o rbldnsd se o binário ou o serviço mudarem (cada reinício são ~3 s sem respostas)
+RBL_MUDOU=0
+cmp -s "$SRC/rbldnsd" /usr/local/sbin/rbldnsd-dnsbl || RBL_MUDOU=1
 install -m 755 "$SRC/rbldnsd" /usr/local/sbin/rbldnsd-dnsbl
 rm -rf "$TMPB"
 RBLDNSD="/usr/local/sbin/rbldnsd-dnsbl"
@@ -292,6 +305,9 @@ fi
 [ -L "$DIR_SITE/config/config.php" ] && aviso "config/config.php é uma ligação simbólica (não foi alterada): confirme se é intencional."
 como_php mkdir -p "$DIR_SITE/data"
 chown -R -h "$PHP_USER":"$PHP_USER" "$DIR_SITE"
+# Base de dados e cópias só legíveis pelo utilizador do PHP (v2.19); o nginx nunca serve data/
+como_php chmod 750 "$DIR_SITE/data"
+como_php find "$DIR_SITE/data" -maxdepth 2 -type f \( -name '*.sqlite*' -o -name '*.zip' \) -exec chmod 640 {} +
 # Pasta do DNS (v2.18): é do root; só a subpasta zona/ (onde a plataforma escreve a lista) é do
 # utilizador do PHP. O endereço do site (geral.zone) e o registo de consultas ficam fora do alcance dele.
 mkdir -p "$DIR_DNS"
@@ -364,6 +380,12 @@ if ($pass !== "-" && $pass !== "") {
         $db->prepare("INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)")->execute([$user, $hash, now()]);
         log_history("utilizador_criado", $user, "Instalador do servidor", "sistema");
     }
+} else {
+    $st = $db->prepare("SELECT COUNT(*) FROM users WHERE username = ?");
+    $st->execute([$user]);
+    if (!(int)$st->fetchColumn()) {
+        echo "AVISO: o utilizador {$user} não existe e não foi criado (sem palavra-passe). Use os utilizadores existentes, ou volte a correr o instalador com uma palavra-passe.\n";
+    }
 }
 @unlink(APP_ROOT . "/data/codigo-instalacao.txt");
 // O próprio servidor nunca pode ser bloqueado
@@ -379,7 +401,12 @@ $z = zone_write();
 echo $z["ok"] ? "OK" : "ERRO: " . $z["error"];
 ' 2>&1)"
 [ "${SAIDA##*$'\n'}" = "OK" ] || { echo "$SAIDA" | sed 's/^/      /'; erro "A configuração da plataforma falhou."; }
-ok "Zona $DOMINIO, servidor de nomes $NS_NOME, administrador $ADMIN"
+if echo "$SAIDA" | grep -q '^AVISO: '; then
+    aviso "$(echo "$SAIDA" | grep '^AVISO: ' | sed 's/^AVISO: //')"
+    ok "Zona $DOMINIO, servidor de nomes $NS_NOME"
+else
+    ok "Zona $DOMINIO, servidor de nomes $NS_NOME, administrador $ADMIN"
+fi
 ok "O IP $IP_PUBLICO ficou em Protegidos (nunca é bloqueado)"
 
 # ---------- agente SSL ----------
@@ -412,6 +439,7 @@ Description=DNSBL - agente SSL (processa um pedido do backoffice)
 [Service]
 Type=oneshot
 TimeoutStartSec=15min
+PrivateTmp=yes
 ExecStart=${PHP_BIN} ${AGENTE}
 EOF
 cat > /etc/systemd/system/dnsbl-ssl-estado.service << EOF
@@ -422,6 +450,7 @@ Description=DNSBL - atualiza o estado do certificado SSL
 [Service]
 Type=oneshot
 TimeoutStartSec=2min
+PrivateTmp=yes
 ExecStart=${PHP_BIN} ${AGENTE} --estado
 EOF
 cat > /etc/systemd/system/dnsbl-ssl-estado.timer << EOF
@@ -459,7 +488,9 @@ systemctl enable "$PHP_FPM" >/dev/null 2>&1
 systemctl restart "$PHP_FPM" >/dev/null 2>&1 || erro "O PHP-FPM não arrancou."
 systemctl enable --now nginx >/dev/null 2>&1
 # A configuração do site é gerada pelo agente (mantém o certificado, se já existir)
-"$PHP_BIN" "$AGENTE" --nginx >/tmp/dnsbl-nginx.log 2>&1 || { sed 's/^/      /' /tmp/dnsbl-nginx.log; erro "Não foi possível configurar o nginx (ver acima)."; }
+NGX_LOG="$(mktemp)"
+"$PHP_BIN" "$AGENTE" --nginx >"$NGX_LOG" 2>&1 || { sed 's/^/      /' "$NGX_LOG"; rm -f "$NGX_LOG"; erro "Não foi possível configurar o nginx (ver acima)."; }
+rm -f "$NGX_LOG"
 systemctl restart nginx || erro "O nginx não arrancou."
 ok "Site em http://${DOMINIO} (raiz ${DIR_SITE})"
 
@@ -475,8 +506,11 @@ fi
 
 # ---------- DNS ----------
 passo "A configurar o servidor DNS"
-cat > "$UNIT_DNS" << EOF
-# Gerado por instalar-dnsbl-v${VERSAO}.sh
+UNIT_TMP="$(mktemp)"
+PROT_HOME="ProtectHome=yes"
+case "$DIR_DNS" in /home/*) PROT_HOME="" ;; esac
+cat > "$UNIT_TMP" << EOF
+# Gerado pelo instalador da DNSBL
 [Unit]
 Description=rbldnsd - DNSBL ${DOMINIO}
 After=network-online.target
@@ -487,10 +521,23 @@ Type=simple
 ExecStart=${RBLDNSD} -n -r ${DIR_DNS} -u rbldnsd -b ${IP_ESCUTA}/53 -c 60 -t 300 -l +consultas.log ${DOMINIO}:ip4set:zona/dnsbl.zone ${DOMINIO}:generic:geral.zone
 Restart=on-failure
 RestartSec=5
+# Proteções (v2.19): o rbldnsd só precisa de ler a zona e escrever o registo de consultas
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=${DIR_DNS}
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_CHROOT CAP_SETUID CAP_SETGID
+${PROT_HOME}
 
 [Install]
 WantedBy=multi-user.target
 EOF
+cmp -s "$UNIT_TMP" "$UNIT_DNS" || RBL_MUDOU=1
+mv -f "$UNIT_TMP" "$UNIT_DNS"
+chmod 644 "$UNIT_DNS"
 # Registo de consultas (lido pelo backoffice para a página Utilização)
 [ -L "$DIR_DNS/consultas.log" ] && rm -f "$DIR_DNS/consultas.log"
 touch "$DIR_DNS/consultas.log"
@@ -506,17 +553,29 @@ ${DIR_DNS}/consultas.log {
     notifempty
     copytruncate
 }
+# Registo do agente SSL
+/var/log/dnsbl-ssl.log {
+    monthly
+    rotate 12
+    compress
+    missingok
+    notifempty
+}
 EOF
 systemctl daemon-reload
-systemctl stop "$SERVICO_DNS" >/dev/null 2>&1
-sleep 1
-if porta53_ocupada; then
-    mostrar_porta53
-    erro "A porta 53 em $IP_ESCUTA foi ocupada por outro serviço (ver acima). Desative-o (systemctl disable --now NOME) e volte a correr o script."
-fi
 systemctl enable "$SERVICO_DNS" >/dev/null 2>&1
-systemctl restart "$SERVICO_DNS"
-sleep 2
+if [ "$RBL_MUDOU" = "1" ] || ! systemctl is-active --quiet "$SERVICO_DNS"; then
+    systemctl stop "$SERVICO_DNS" >/dev/null 2>&1
+    sleep 1
+    if porta53_ocupada; then
+        mostrar_porta53
+        erro "A porta 53 em $IP_ESCUTA foi ocupada por outro serviço (ver acima). Desative-o (systemctl disable --now NOME) e volte a correr o script."
+    fi
+    systemctl restart "$SERVICO_DNS"
+    sleep 2
+else
+    ok "rbldnsd sem alterações: não foi reiniciado (sem corte no DNS)"
+fi
 systemctl is-active --quiet "$SERVICO_DNS" || { journalctl -u "$SERVICO_DNS" -n 15 --no-pager | sed 's/^/      /'; erro "O rbldnsd não arrancou."; }
 ok "rbldnsd ativo em ${IP_ESCUTA}:53, com registo de consultas"
 
@@ -550,11 +609,17 @@ R="$(dig +short +time=2 +tries=1 @"$IP_ESCUTA" "1.0.0.127.${DOMINIO}" A 2>/dev/n
 if [ -z "$R" ]; then ok "Lista: 1.0.0.127 não listado (correto)"; else aviso "Lista: 1.0.0.127 devia não estar listado"; FALHOU=1; fi
 R="$(dig +short +time=2 +tries=1 @"$IP_ESCUTA" "${DOMINIO}" A 2>/dev/null)"
 if [ "$R" = "$IP_PUBLICO" ]; then ok "Site: ${DOMINIO} → ${IP_PUBLICO}"; else aviso "Site: ${DOMINIO} responde '${R}'"; FALHOU=1; fi
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${DOMINIO}" "http://127.0.0.1/index.php?p=login")"
-if [ "$CODE" = "200" ]; then ok "Site: página de entrada responde (HTTP 200)"; else aviso "Site: HTTP ${CODE}"; FALHOU=1; fi
+# Com certificado (e HTTPS obrigatório), a porta 80 redireciona tudo: os testes usam HTTPS
+if [ -f "/etc/letsencrypt/live/${DOMINIO}/fullchain.pem" ] || [ -f /etc/dnsbl/ssl/fullchain.pem ]; then
+    URL_TESTE="https://${DOMINIO}"; CURL_OPC=(-sk --resolve "${DOMINIO}:443:127.0.0.1")
+else
+    URL_TESTE="http://${DOMINIO}"; CURL_OPC=(-s --resolve "${DOMINIO}:80:127.0.0.1")
+fi
+CODE="$(curl "${CURL_OPC[@]}" -o /dev/null -w '%{http_code}' "${URL_TESTE}/index.php?p=login")"
+if [ "$CODE" = "200" ]; then ok "Site: página de entrada responde (HTTP 200)"; else aviso "Site: HTTP ${CODE} em ${URL_TESTE}"; FALHOU=1; fi
 if [ -f "$DIR_SITE/data/ssl/estado.json" ]; then ok "Agente SSL: estado publicado para o backoffice"; else aviso "Agente SSL: estado não publicado"; FALHOU=1; fi
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${DOMINIO}" "http://127.0.0.1/data/acesso-teste.txt")"
-if [ "$CODE" = "404" ] || [ "$CODE" = "403" ]; then ok "Site: pasta data/ protegida"; else aviso "Site: pasta data/ acessível (HTTP ${CODE})!"; FALHOU=1; fi
+CODE="$(curl "${CURL_OPC[@]}" -o /dev/null -w '%{http_code}' "${URL_TESTE}/data/acesso-teste.txt")"
+if [ "$CODE" = "200" ]; then aviso "Site: pasta data/ acessível (HTTP 200)!"; FALHOU=1; else ok "Site: pasta data/ protegida (HTTP ${CODE})"; fi
 
 # ---------- resumo ----------
 echo

@@ -296,7 +296,11 @@ function den_remetente_autenticado(array $h): bool
             continue; // cabeçalhos locais acima (ex.: entrega na caixa)
         }
         $vistoNosso = true;
-        if (preg_match('/\bwith\s+(?:e?smtps?a|utf8smtps?a|asmtp|local)\b/i', $rec)) {
+        // O protocolo só conta no troço «by <servidor> [(…)] with <protocolo>»: sem os comentários entre
+        // parênteses nem os endereços <…>, um envelope-from «"with local"@…» não engana a verificação
+        $semComent = preg_replace(['/<[^>]*>/', '/"[^"]*"/'], ' ', $rec);
+        if (preg_match('/\bby\s+\S+\s+(?:\([^)]*\)\s*)*with\s+(\S+)/i', $semComent, $pm)
+            && preg_match('/^(?:e?smtps?a|utf8smtps?a|asmtp|local)$/i', rtrim($pm[1], ';'))) {
             return true;
         }
         $x = den_ip_do_received($rec);
@@ -470,6 +474,18 @@ function den_tratar_mensagem(string $raw): int
         $ip = $orig['ip'];
         $r  = ip_parse($ip);
         $ptr = PHP_SAPI === 'cli' ? (string)(ip_ptr($ip) ?? '') : '';
+        $msgid = mb_substr(trim(mime_cab($sh, 'message-id'), " <>\t"), 0, 250);
+        $dominio = den_dominio_responsavel($sh);
+        if ($msgid !== '') {
+            // A mesma mensagem já denunciada (reencaminhada duas vezes): não conta outra vez
+            $st = $db->prepare('SELECT 1 FROM reports WHERE msgid = ? AND ip = ? LIMIT 1');
+            $st->execute([$msgid, $ip]);
+            if ($st->fetchColumn()) {
+                $ins->execute([now(), $reporter, $ip, $ptr, $remet, $assunto, $data, 'repetida', 'A mesma mensagem (Message-ID) já tinha sido denunciada.']);
+                $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, (int)$db->lastInsertId()]);
+                continue;
+            }
+        }
         if ($proprio = ip_servidor_proprio($ip)) {
             [$estado, $det] = ['proprio', "Servidor próprio ({$proprio}): nunca bloqueado. Recebido por {$orig['por']}."];
         } elseif ($pv = fornecedor_que_contem($db, $r)) {
@@ -479,7 +495,11 @@ function den_tratar_mensagem(string $raw): int
         } else {
             [$estado, $det] = ['pendente', "Recebido por {$orig['por']}."];
         }
+        if ($estado === 'pendente' && $ptr !== '' && ($pv = ptr_provider($ptr)) && ptr_confirmado($ip, $ptr)) {
+            $det .= " Nome reverso de {$pv} confirmado ({$ptr}): provável serviço legítimo abusado.";
+        }
         $ins->execute([now(), $reporter, $ip, $ptr, $remet, $assunto, $data, $estado, $det]);
+        $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, (int)$db->lastInsertId()]);
         $n++;
     }
     return $n;
@@ -497,6 +517,11 @@ function den_processar(bool $forcar = false): array
     }
     setting_set('den_em', now());
     $vistos = json_decode(setting('den_uidls'), true) ?: [];
+    $falhas = json_decode(setting('den_falhas'), true) ?: []; // tentativas por mensagem que não chegaram ao fim
+    $gravar = function () use (&$vistos, &$falhas): void {
+        setting_set('den_uidls', json_encode(array_values(array_slice($vistos, -5000))));
+        setting_set('den_falhas', json_encode($falhas));
+    };
     try {
         $s = pop3_ligar();
         try {
@@ -524,6 +549,19 @@ function den_processar(bool $forcar = false): array
                 if (++$novas > DEN_MAX_MSGS) {
                     break; // as restantes ficam para a próxima leitura
                 }
+                if ($u !== '' && (int)($falhas[$u] ?? 0) >= 3) {
+                    // Esta mensagem falhou 3 vezes seguidas: fica marcada como vista para não bloquear as outras
+                    db()->prepare("INSERT INTO reports (received_at, status, detail) VALUES (?, 'erro', ?)")
+                        ->execute([now(), 'Mensagem ignorada depois de 3 tentativas falhadas de leitura (identificador ' . mb_substr($u, 0, 60) . ').']);
+                    $vistos[] = $u;
+                    unset($falhas[$u]);
+                    $gravar();
+                    continue;
+                }
+                if ($u !== '') {
+                    $falhas[$u] = (int)($falhas[$u] ?? 0) + 1;
+                    $gravar();
+                }
                 if ($bytes > DEN_MAX_TAMANHO) {
                     db()->prepare("INSERT INTO reports (received_at, status, detail) VALUES (?, 'erro', ?)")
                         ->execute([now(), 'Mensagem com ' . fmt_bytes($bytes) . ' ignorada (máximo ' . fmt_bytes(DEN_MAX_TAMANHO) . ').']);
@@ -532,7 +570,10 @@ function den_processar(bool $forcar = false): array
                 }
                 $res['lidas']++;
                 if ($u !== '') {
+                    // Gravado logo a seguir a cada mensagem: uma falha mais à frente não a volta a tratar
                     $vistos[] = $u;
+                    unset($falhas[$u]);
+                    $gravar();
                 }
                 if (setting('den_apagar') === '1') {
                     pop3_cmd($s, 'DELE ' . $num);
@@ -546,7 +587,8 @@ function den_processar(bool $forcar = false): array
         // (com «Apagar» desligado, uma caixa grande nunca volta a ser lida em duplicado)
         $naCaixa = array_flip(array_values($uid));
         $vistos  = $uid ? array_values(array_filter($vistos, fn ($x) => isset($naCaixa[$x]))) : array_slice($vistos, -1000);
-        setting_set('den_uidls', json_encode($vistos));
+        $falhas  = array_filter($falhas, fn ($k) => isset($naCaixa[$k]), ARRAY_FILTER_USE_KEY);
+        $gravar();
         setting_set('den_erro', '');
     } catch (Throwable $e) {
         $res['erro'] = $e->getMessage();
@@ -559,6 +601,48 @@ function den_processar(bool $forcar = false): array
         log_history('denuncias_lidas', 'caixa de denúncias', "{$res['lidas']} mensagens, {$res['denuncias']} denúncias", 'sistema');
     }
     return $res;
+}
+
+/**
+ * Domínio responsável pela mensagem de spam: o d= da assinatura DKIM (se houver), senão o domínio do From.
+ * Serve para contar abusos repetidos da mesma conta ou domínio, mesmo quando o IP é de um fornecedor protegido.
+ */
+function den_dominio_responsavel(array $h): string
+{
+    $dkim = mime_cab($h, 'dkim-signature');
+    if ($dkim !== '' && preg_match('/(?:^|;)\s*d=([A-Za-z0-9.-]+)/', $dkim, $m)) {
+        return strtolower($m[1]);
+    }
+    $de = mime_texto(mime_cab($h, 'from'));
+    if (preg_match('/@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/', $de, $m)) {
+        return strtolower($m[1]);
+    }
+    return '';
+}
+
+/** Preenche o nome reverso das denúncias pendentes e dos pedidos de remoção que ainda não o têm (tarefa cron). */
+function den_ptr_preencher(int $max = 20): int
+{
+    $db = db();
+    $n = 0;
+    $limite = microtime(true) + 20;
+    foreach ($db->query("SELECT DISTINCT ip FROM reports WHERE status = 'pendente' AND ptr = '' AND ip <> '' LIMIT {$max}")->fetchAll(PDO::FETCH_COLUMN) as $ip) {
+        if (microtime(true) > $limite) {
+            break;
+        }
+        $ptr = (string)(ip_ptr((string)$ip) ?? '');
+        $db->prepare("UPDATE reports SET ptr = ? WHERE ip = ? AND status = 'pendente' AND ptr = ''")->execute([$ptr !== '' ? $ptr : '-', $ip]);
+        $n++;
+    }
+    foreach ($db->query("SELECT DISTINCT ip FROM removal_requests WHERE ptr = '' LIMIT {$max}")->fetchAll(PDO::FETCH_COLUMN) as $ip) {
+        if (microtime(true) > $limite) {
+            break;
+        }
+        $ptr = (string)(ip_ptr((string)$ip) ?? '');
+        $db->prepare("UPDATE removal_requests SET ptr = ? WHERE ip = ? AND ptr = ''")->execute([$ptr !== '' ? $ptr : '-', $ip]);
+        $n++;
+    }
+    return $n;
 }
 
 function den_pendentes(): int

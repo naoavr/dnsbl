@@ -3,13 +3,14 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v1.6 — comunicação com o agente SSL
+ * DNSBL v2.11 — comunicação com o agente SSL
  *
  * O backoffice corre sem privilégios. As operações sobre certificados e
  * nginx são feitas pelo agente /usr/local/lib/dnsbl/ssl-agente.php (root),
  * instalado pelo instalador do servidor (v2.2 ou superior).
  *
  *   data/ssl/pedido.json   pedido do backoffice (o agente apaga-o ao ler)
+ *   data/ssl/em_curso.json operação que o agente está a executar (v2.11; apagado no fim)
  *   data/ssl/estado.json   estado e resultado da última operação (escrito pelo agente)
  *   data/ssl/upload/       certificado próprio a instalar (apagado pelo agente)
  */
@@ -34,11 +35,27 @@ function ssl_estado(): ?array
     return is_array($e) ? $e : null;
 }
 
-/** Há um pedido à espera do agente? Devolve a idade em segundos, ou null. */
+/** Há um pedido à espera do agente ou a ser executado? Devolve a idade em segundos, ou null. */
 function ssl_pedido_pendente(): ?int
 {
-    $f = ssl_dir() . '/pedido.json';
-    return is_file($f) ? max(0, time() - (int)filemtime($f)) : null;
+    foreach (['pedido.json', 'em_curso.json'] as $n) {
+        $f = ssl_dir() . '/' . $n;
+        if (is_file($f)) {
+            return max(0, time() - (int)filemtime($f));
+        }
+    }
+    return null;
+}
+
+/** Operação em execução pelo agente (['acao', 'desde']), ou null. */
+function ssl_em_curso(): ?array
+{
+    $f = ssl_dir() . '/em_curso.json';
+    if (!is_file($f)) {
+        return null;
+    }
+    $e = json_decode((string)file_get_contents($f), true);
+    return is_array($e) ? $e : ['acao' => '', 'desde' => date('Y-m-d H:i:s', (int)filemtime($f))];
 }
 
 /** Cria um pedido para o agente. Devolve o identificador ou lança exceção. */

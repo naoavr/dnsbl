@@ -83,11 +83,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect(url('pedidos'));
     }
 
-    $db->prepare('UPDATE removal_requests SET status = ?, decided_at = ?, decided_by = ?, decision = ?, reply = ? WHERE id = ?')
-       ->execute([$novo, now(), username(), $decisao, $resposta, $pedido['id']]);
-    log_history('remocao_decidida', $ip, $decisao . ($resposta !== '' ? ' — ' . mb_substr($resposta, 0, 120) : ''));
+    // A decisão vale para todos os pedidos pendentes deste IP (podem vir de vários requerentes)
+    $st = $db->prepare("SELECT * FROM removal_requests WHERE ip = ? AND status = 'pendente'");
+    $st->execute([$ip]);
+    $todos = $st->fetchAll();
+    $db->prepare("UPDATE removal_requests SET status = ?, decided_at = ?, decided_by = ?, decision = ?, reply = ? WHERE ip = ? AND status = 'pendente'")
+       ->execute([$novo, now(), username(), $decisao, $resposta, $ip]);
+    log_history('remocao_decidida', $ip, $decisao . (count($todos) > 1 ? ' (' . count($todos) . ' pedidos)' : '') . ($resposta !== '' ? ' — ' . mb_substr($resposta, 0, 120) : ''));
+    if (strpos($decisao, 'ficou protegido') !== false || $acao === 'excluir') {
+        $decisao .= '. O IP ficou numa exceção (Protegidos → «Pedido de remoção»): um bloqueio futuro desse IP pede confirmação e retira a exceção';
+    }
 
     $enviado = false;
+    $avisados = 0;
     if ($avisar) {
         $txt = $novo === 'aprovado'
             ? "O pedido de remoção de {$ip} foi aprovado. O IP deixa de ser bloqueado dentro de alguns minutos.\n\nThe removal request for {$ip} was approved. It will be delisted within a few minutes."
@@ -95,9 +103,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($resposta !== '') {
             $txt .= "\n\n" . $resposta;
         }
-        $enviado = pub_responder($pedido, $novo === 'aprovado' ? "Remoção aprovada: {$ip}" : "Pedido de remoção: {$ip}", $txt);
+        $emails = [];
+        foreach ($todos as $pd) {
+            $em = strtolower((string)$pd['email']);
+            if (isset($emails[$em])) {
+                continue;
+            }
+            $emails[$em] = true;
+            if (pub_responder($pd, $novo === 'aprovado' ? "Remoção aprovada: {$ip}" : "Pedido de remoção: {$ip}", $txt)) {
+                $avisados++;
+            }
+        }
+        $enviado = $avisados === count($emails);
     }
-    flash('success', $decisao . '.' . ($avisar ? ($enviado ? ' O requerente foi avisado por email.' : ' Não foi possível enviar o email ao requerente.') : ''));
+    flash('success', $decisao . '.' . ($avisar ? ($enviado ? ($avisados > 1 ? " Os {$avisados} requerentes foram avisados por email." : ' O requerente foi avisado por email.') : ' Não foi possível enviar o email a todos os requerentes.') : ''));
     redirect(url('pedidos'));
 }
 
@@ -151,7 +170,7 @@ $urlPublico = (setting('url_site') !== '' ? setting('url_site') : base_url()) . 
                         if ($outras): ?>
                         <div><dt>Também bloqueado por</dt><dd class="mono small"><?= h(implode(', ', $outras)) ?></dd></div>
                     <?php endif; endif; ?>
-                    <div><dt>Nome reverso do IP</dt><dd class="mono small"><?= h(ip_ptr($pd['ip']) ?? 'sem PTR') ?></dd></div>
+                    <div><dt>Nome reverso do IP</dt><dd class="mono small"><?= h(($pd['ptr'] ?? '') === '' ? 'por verificar (tarefa cron)' : ($pd['ptr'] === '-' ? 'sem PTR' : $pd['ptr'])) ?></dd></div>
                     <?php if ($pd['status'] !== 'pendente'): ?>
                         <div><dt>Decisão</dt><dd><?= h($pd['decision']) ?> · <?= h($pd['decided_by']) ?>, <?= h(fmt_dt($pd['decided_at'])) ?></dd></div>
                     <?php endif; ?>
@@ -208,7 +227,7 @@ $urlPublico = (setting('url_site') !== '' ? setting('url_site') : base_url()) . 
                     <div><dt>Consultas por IP de origem</dt><dd><?= PUB_CONSULTAS_HORA ?> por hora</dd></div>
                     <div><dt>Pedidos por IP de origem</dt><dd><?= PUB_PEDIDOS_HORA ?> por hora</dd></div>
                     <div><dt>Pedidos por IP listado</dt><dd>1 pendente de cada vez</dd></div>
-                    <div><dt>Contra robôs</dt><dd>pergunta e campo escondido</dd></div>
+                    <div><dt>Contra robôs</dt><dd>prova de trabalho no browser (mais difícil quando há muitos pedidos) e campo escondido</dd></div>
                 </dl>
                 <p class="muted small">A página nunca mostra o motivo interno, a não ser que a publicação do motivo esteja ativa em Definições.</p>
             </div>

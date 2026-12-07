@@ -1,5 +1,109 @@
 # DNSBL — Alterações
 
+## v2.11
+
+Segunda ronda de correções da revisão de 7 de dezembro (os achados de gravidade baixa e as melhorias). Para atualizar o agente SSL (v1.4), o rbldnsd e os serviços, volte a correr o instalador (`install.sh`, v2.19) no servidor.
+
+**Zona e servidor DNS**
+- A marca «zona por gerar» é feita também depois de cada alteração, e a zona é lida num só instantâneo da base de dados: uma geração a meio já não deixa uma entrada de fora.
+- Depois de repor uma cópia da base de dados, a zona é gerada de novo (a versão do ficheiro não corresponde à da base de dados) e as versões nunca andam para trás.
+- Um ficheiro da zona em falta ou ilegível é gerado de novo e fica registado.
+- rbldnsd: deteta duas gerações no mesmo segundo com o mesmo tamanho (inode e nanossegundos). Se o ficheiro da zona não se conseguir abrir numa recarga, continua a servir os dados anteriores em vez de responder SERVFAIL a toda a zona. O tipo 256 (URI) já não é recusado.
+- Verificação dos servidores DNS:
+  - «A propagar» dura no máximo 10 minutos seguidos (um secundário parado já não fica escondido);
+  - a resposta tem de corresponder à pergunta feita;
+  - informação sobre a delegação vista de fora (NS da zona-mãe comparados com as Definições).
+- Tarefas: nos pedidos web só correm como recurso, quando a tarefa cron está parada, e sem a verificação DNS nem a do GitHub. A tarefa cron espera pelo bloqueio em vez de perder o minuto, e os alertas correm sempre.
+
+**Entradas, protegidos e fornecedores**
+- «Confirmo» só vale para as linhas que tiveram aviso no envio anterior. As que ficaram por verificar por falta de tempo nunca entram sem verificação; isto inclui a verificação de servidores próprios depois de 30 segundos.
+- Um IP com bits de máquina (ex.: 45.11.12.200/24) pede confirmação, nas Entradas e nos Protegidos.
+- Duas entradas iguais em simultâneo já não são criadas (verificação e gravação atómicas).
+- Paginação e pesquisa:
+  - uma página fora do intervalo vai para a última;
+  - a pesquisa trata `%` e `_` como texto.
+- O texto de rejeição é cortado no fim de uma palavra («...»), e as Definições recusam um texto que não caiba com o contacto.
+- CSV:
+  - o cabeçalho não conta para o limite de 5000 linhas;
+  - a proteção contra fórmulas cobre TAB e CR.
+- Retirar um protegido diz quantas entradas voltam a ser publicadas (também na confirmação).
+- Servidores próprios: padrões validados da mesma forma em Protegidos e nas Denúncias. Recusa `*`, `*.pt` e `*.com.pt`, e os padrões largos já gravados são ignorados.
+- Fornecedores:
+  - nos acrescentados, as redes maiores que /12 são ignoradas, e um aumento grande dos endereços fica suspenso até «Atualizar agora»;
+  - a tabela mostra o total de endereços;
+  - novo campo «Sufixo do nome reverso», que protege os servidores do fornecedor também fora do SPF;
+  - nomes reversos novos: Fastmail, Postmark, Mailjet, Salesforce e SAPO.
+
+**Início de sessão e segurança**
+- Ações sensíveis (utilizadores, atualizações, servidores de email, certificado SSL, exportação da zona, chave dos segredos) pedem a palavra-passe e o código de novo, válidos 10 minutos.
+- As sessões têm duração máxima de 12 horas (`session_max_hours` no config.php).
+- O tempo de resposta do login já não revela se o utilizador existe.
+- O bloqueio por utilizador não se aplica a browsers onde esse utilizador já entrou, através de um cookie de dispositivo conhecido. Quem tenta adivinhar já não consegue deixar um administrador de fora.
+- Os nomes de utilizador já não distinguem maiúsculas na criação.
+- A ficha CSRF muda no login, e a do endereço só é aceite no «Terminar sessão».
+- Os proxies de confiança aceitam IPv6.
+- Content-Security-Policy sem estilos inline (`style-src 'self'`), mais `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` e `Permissions-Policy`. O logótipo configurado por URL https é permitido.
+- `/verificar/` (com barra) redireciona para `/verificar`. Origem e Histórico já não dão erro com parâmetros inválidos.
+- Base de dados:
+  - índices nos limites de login e da página pública;
+  - `synchronous = NORMAL`;
+  - a página pública conta o IPv6 por /64;
+  - ficheiros novos sem leitura para outros utilizadores (umask 0027; `data/` com 750 pelo instalador).
+
+**Denúncias e pedidos de remoção**
+- O progresso da leitura POP3 é gravado mensagem a mensagem; uma mensagem que falhe 3 vezes fica marcada e deixa de bloquear as outras.
+- A verificação «enviada com autenticação» só lê o protocolo no troço «by … with»: um envelope-from com aspas já não a engana.
+- As páginas Denúncias e Pedidos já não fazem consultas DNS ao abrir; os nomes reversos são preenchidos pela tarefa cron.
+- Denúncias repetidas (mesmo Message-ID) não contam outra vez.
+- O separador Pendentes mostra o total real.
+- Domínio responsável (DKIM ou From), com o número de denúncias em 30 dias.
+- Pedidos de remoção:
+  - vários pedidos para o mesmo IP, de emails diferentes (máximo 5), para que um pedido falso não impeça o verdadeiro responsável;
+  - a decisão vale para todos e avisa todos os requerentes;
+  - limites globais de 20 pedidos por hora e 50 pendentes;
+  - o envio do pedido conta como consulta.
+- Prova de trabalho:
+  - funciona com várias abas;
+  - corre num Web Worker;
+  - fica mais difícil quando há muitos pedidos.
+
+**Atualizações, cópias, segredos e alertas**
+- Pacotes com `./` ou `//` nos caminhos são recusados (não podem substituir `config.php`, a chave ou a base de dados).
+- Os ficheiros de código que deixam de existir numa versão nova são apagados (php, js e css em app/, assets/, bin/ e public/).
+- Durante a atualização, o site responde «em manutenção» e a tarefa cron espera. Se uma atualização for interrompida, o Painel avisa.
+- Antes de atualizar, o espaço livre é verificado. As cópias da base de dados são verificadas (`quick_check`).
+- Não é possível repor cópias de código anteriores à v2.7.
+- «Instalar» só instala o pacote que foi revisto (SHA-256), e um segundo envio já não substitui o pacote pendente.
+- Cópias: instruções completas e o botão «Transferir a chave dos segredos».
+- Se `config/segredos.key` desaparecer com segredos já cifrados, não é criada outra chave, e o Painel diz para repor a original. A chave nasce com 0600.
+- Novo `bin/rodar-chave.php` para trocar a chave dos segredos.
+- Alertas:
+  - certificado «expira hoje» e «expirado»;
+  - os alertas de recuperação são repetidos se o envio falhar;
+  - AUTH PLAIN quando o servidor SMTP não oferece LOGIN;
+  - assunto codificado conforme o RFC 2047;
+  - a página explica todos os alertas.
+
+**Agente SSL (v1.4) e instalador (v2.19)**
+- Certificado próprio:
+  - só é instalado depois de o `nginx -t` aceitar a configuração; se falhar, o anterior e o modo ficam como estavam;
+  - a cadeia tem de corresponder ao certificado;
+  - um certificado ainda não válido é recusado.
+- Uma configuração do nginx inválida, sem configuração anterior, é retirada (o nginx continua a arrancar). Também passa a indicar quando o erro está noutro site.
+- O backoffice mostra «A executar: …» enquanto o certbot trabalha. A chave privada carregada nunca fica esquecida na pasta do site.
+- HSTS:
+  - enviado pelo nginx só com o HTTPS obrigatório;
+  - pela aplicação, só com `force_https`.
+- Cabeçalhos de segurança também nos ficheiros estáticos.
+- Uma renovação feita durante outra operação recarrega o nginx no fim; o certbot tem um tempo máximo.
+- Instalador:
+  - o rbldnsd só é reiniciado quando muda (sem corte no DNS);
+  - proteções do systemd no rbldnsd e no agente;
+  - rotação do registo do agente;
+  - testes por HTTPS quando há certificado;
+  - aviso quando o administrador indicado não existe;
+  - `--remover` retira também o gancho do certbot e os restantes ficheiros.
+
 ## v2.10
 
 Correções de funcionamento e de segurança (revisão de 7 de dezembro). Para atualizar o agente SSL e os serviços, volte a correr o instalador (`install.sh`, v2.18) no servidor.

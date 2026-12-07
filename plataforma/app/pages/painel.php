@@ -85,7 +85,12 @@ $sslCert = $sslEst['certificado'] ?? null;
     Confirme <code>/etc/cron.d/dnsbl</code> e o serviço cron no servidor.
 </div>
 <?php endif; ?>
-<?php if (segredos_chave() === null): ?>
+<?php if ($interrompida = upd_interrompida()): ?>
+<div class="alert alert-error">Uma atualização foi interrompida a meio: pode haver ficheiros de versões diferentes. Em <a href="<?= h(url('atualizacoes')) ?>">Atualizações</a>, reponha a cópia <code><?= h($interrompida) ?></code> ou instale de novo a versão pretendida.</div>
+<?php endif; ?>
+<?php if (segredos_chave_em_falta()): ?>
+<div class="alert alert-error">Falta o ficheiro <code>config/segredos.key</code>, mas a base de dados tem segredos cifrados com ele (palavras-passe SMTP e POP3, token do GitHub, chaves dos dois passos). Reponha o ficheiro original: enquanto faltar, esses segredos não se leem e não é possível guardar palavras-passe novas.</div>
+<?php elseif (segredos_chave() === null): ?>
 <div class="alert alert-error">Não foi possível criar ou ler a chave dos segredos (<code>config/segredos.key</code>): as palavras-passe SMTP e POP3 e o token do GitHub ficam sem cifra. Confirme que a pasta <code>config/</code> pertence ao utilizador do PHP.</div>
 <?php elseif ($ilegiveis = segredos_ilegiveis()): ?>
 <div class="alert alert-error">
@@ -137,7 +142,7 @@ $sslCert = $sslEst['certificado'] ?? null;
                     <?php foreach ($reasons as $r): ?>
                         <li>
                             <span class="bar-label" title="<?= h($r['reason']) ?>"><?= h($r['reason']) ?></span>
-                            <span class="bar-track"><span class="bar-fill" style="width: <?= max(2, round($r['c'] / $reasonMax * 100)) ?>%"></span></span>
+                            <span class="bar-track"><span class="bar-fill <?= barra_classe($r['c'] / $reasonMax) ?>"></span></span>
                             <span class="bar-value"><?= h(fmt_num($r['c'])) ?></span>
                         </li>
                     <?php endforeach; ?>

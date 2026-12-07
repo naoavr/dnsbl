@@ -3,7 +3,7 @@ defined('APP_ROOT') || exit;
 $db   = db();
 $tipo = (string)($_GET['tipo'] ?? '');
 $q    = trim((string)($_GET['q'] ?? ''));
-$pg   = max(1, (int)($_GET['pg'] ?? 1));
+$pg   = max(1, min(1000000, (int)($_GET['pg'] ?? 1)));
 $per  = 50;
 $labels = history_labels();
 
@@ -16,14 +16,15 @@ if ($tipo !== '' && isset($labels[$tipo])) {
     $tipo = '';
 }
 if ($q !== '') {
-    $where[] = '(target LIKE :q OR details LIKE :q OR username LIKE :q)';
-    $params[':q'] = '%' . $q . '%';
+    $where[] = "(target LIKE :q ESCAPE '\\' OR details LIKE :q ESCAPE '\\' OR username LIKE :q ESCAPE '\\')";
+    $params[':q'] = '%' . addcslashes($q, '%_\\') . '%';
 }
 $sqlWhere = $where ? 'WHERE ' . implode(' AND ', $where) : '';
 
 $st = $db->prepare("SELECT COUNT(*) FROM history {$sqlWhere}");
 $st->execute($params);
 $total = (int)$st->fetchColumn();
+$pg = min($pg, max(1, (int)ceil($total / $per)));
 
 $st = $db->prepare("SELECT * FROM history {$sqlWhere} ORDER BY id DESC LIMIT {$per} OFFSET " . (($pg - 1) * $per));
 $st->execute($params);

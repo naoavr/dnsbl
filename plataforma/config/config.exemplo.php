@@ -23,6 +23,7 @@ return [
 
     // Termina a sessão ao fim de X minutos sem atividade
     'session_idle_minutes' => 120,
+    'session_max_hours'    => 12,     // duração máxima de uma sessão, mesmo sempre usada (v2.11)
 
     // Redireciona sempre para HTTPS (exceto localhost). Desative só para testes.
     'force_https'  => true,

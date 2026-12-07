@@ -850,3 +850,29 @@ td .origem { margin-top: 2px; }
     .table-cards td .nome-fonte input { min-width: 0; width: 150px; }
     .table-cards .badge { white-space: normal; text-align: right; }
 }
+
+/* v2.11: classes em vez de estilos inline (CSP style-src 'self') */
+.fim { align-self: flex-end; }
+.mt-8 { margin-top: 8px; }
+.texto-aviso { color: var(--warn); }
+.borda-topo { border-top: 1px solid var(--line); }
+.bar-fill.w5 { width: 5%; }
+.bar-fill.w10 { width: 10%; }
+.bar-fill.w15 { width: 15%; }
+.bar-fill.w20 { width: 20%; }
+.bar-fill.w25 { width: 25%; }
+.bar-fill.w30 { width: 30%; }
+.bar-fill.w35 { width: 35%; }
+.bar-fill.w40 { width: 40%; }
+.bar-fill.w45 { width: 45%; }
+.bar-fill.w50 { width: 50%; }
+.bar-fill.w55 { width: 55%; }
+.bar-fill.w60 { width: 60%; }
+.bar-fill.w65 { width: 65%; }
+.bar-fill.w70 { width: 70%; }
+.bar-fill.w75 { width: 75%; }
+.bar-fill.w80 { width: 80%; }
+.bar-fill.w85 { width: 85%; }
+.bar-fill.w90 { width: 90%; }
+.bar-fill.w95 { width: 95%; }
+.bar-fill.w100 { width: 100%; }

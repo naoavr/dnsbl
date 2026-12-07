@@ -3,18 +3,24 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v1.9 — página pública de consulta e pedidos de remoção
+ * DNSBL v2.11 — página pública de consulta e pedidos de remoção
  */
 
 const PUB_CONSULTAS_HORA = 30;   // consultas por IP de origem e hora
 const PUB_PEDIDOS_HORA   = 3;    // pedidos de remoção por IP de origem e hora
+const PUB_PEDIDOS_IP_PENDENTES = 5;      // pedidos pendentes para o mesmo IP listado (de emails diferentes)
+const PUB_GLOBAL_HORA          = 20;     // pedidos novos por hora, no total
+const PUB_GLOBAL_PENDENTES     = 50;     // pedidos pendentes no total
 
 /** Regista um acesso público e diz se ainda está dentro do limite. */
 function pub_limite(string $tipo, int $max): bool
 {
     $db = db();
-    $ip = client_ip();
-    $db->prepare('DELETE FROM public_hits WHERE created_at < ?')->execute([date('Y-m-d H:i:s', strtotime('-1 day'))]);
+    $ip = login_ip_chave(client_ip()); // IPv6 contado por /64, como no login
+    if (random_int(1, 50) === 1) {
+        // Limpeza de vez em quando (com índice), não em cada visita
+        $db->prepare('DELETE FROM public_hits WHERE created_at < ?')->execute([date('Y-m-d H:i:s', strtotime('-1 day'))]);
+    }
     $st = $db->prepare('SELECT COUNT(*) FROM public_hits WHERE ip = ? AND kind = ? AND created_at >= ?');
     $st->execute([$ip, $tipo, date('Y-m-d H:i:s', strtotime('-1 hour'))]);
     if ((int)$st->fetchColumn() >= $max) {
@@ -53,31 +59,48 @@ function pub_estado_ip(string $ip): ?array
  */
 const PUB_POW_BITS = 20;
 
-function pub_desafio(): string
+/** Dificuldade adaptativa (v2.11): sobe quando há muitos pedidos na última hora. */
+function pub_pow_bits(): int
 {
-    $d = bin2hex(random_bytes(16));
-    $_SESSION['pub_desafio'] = $d;
-    $_SESSION['pub_desde']   = time();
-    return $d;
+    $st = db()->prepare('SELECT COUNT(*) FROM removal_requests WHERE created_at >= ?');
+    $st->execute([date('Y-m-d H:i:s', strtotime('-1 hour'))]);
+    $n = (int)$st->fetchColumn();
+    return $n >= 30 ? 24 : ($n >= 10 ? 22 : PUB_POW_BITS);
 }
 
-/** Confirma a solução e gasta o desafio (sucesso ou não). */
-function pub_desafio_ok(string $n): bool
+/**
+ * Cria um desafio novo. Guardam-se até 5 por sessão (várias abas abertas funcionam);
+ * cada um serve uma vez e expira ao fim de 30 minutos. Devolve ['d' => desafio, 'b' => bits].
+ */
+function pub_desafio(): array
 {
-    $d     = (string)($_SESSION['pub_desafio'] ?? '');
-    $desde = (int)($_SESSION['pub_desde'] ?? 0);
-    unset($_SESSION['pub_desafio'], $_SESSION['pub_desde']);
-    if ($d === '' || !preg_match('/^\d{1,12}$/', $n) || time() - $desde > 1800 || time() - $desde < 2) {
+    $d = bin2hex(random_bytes(16));
+    $b = pub_pow_bits();
+    $lista = (array)($_SESSION['pub_desafios'] ?? []);
+    $lista[$d] = ['t' => time(), 'b' => $b];
+    $_SESSION['pub_desafios'] = array_slice($lista, -5, null, true);
+    return ['d' => $d, 'b' => $b];
+}
+
+/** Confirma a solução do desafio $d e gasta-o (sucesso ou não). */
+function pub_desafio_ok(string $d, string $n): bool
+{
+    $lista = (array)($_SESSION['pub_desafios'] ?? []);
+    $info  = $lista[$d] ?? null;
+    unset($lista[$d]);
+    $_SESSION['pub_desafios'] = $lista;
+    if (!is_array($info) || !preg_match('/^[0-9a-f]{32}$/', $d) || !preg_match('/^\d{1,12}$/', $n) || time() - (int)$info['t'] > 1800) {
         return false;
     }
+    $bits = (int)$info['b'];
     $h = hash('sha256', $d . ':' . $n, true);
-    $cheios = intdiv(PUB_POW_BITS, 8);
+    $cheios = intdiv($bits, 8);
     for ($i = 0; $i < $cheios; $i++) {
         if ($h[$i] !== "\0") {
             return false;
         }
     }
-    $resto = PUB_POW_BITS % 8;
+    $resto = $bits % 8;
     return $resto === 0 || (ord($h[$cheios]) >> (8 - $resto)) === 0;
 }
 

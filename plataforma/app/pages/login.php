@@ -18,6 +18,7 @@ $since = date('Y-m-d H:i:s', strtotime('-15 minutes'));
 // Limites: 5 falhas por IP (ou rede /64 IPv6) e 10 falhas por utilizador, em 15 minutos
 const LOGIN_MAX_IP         = 5;
 const LOGIN_MAX_UTILIZADOR = 10;
+const LOGIN_HASH_FICTICIO  = '$2y$10$ubelHTHivErwVq2nAvb1HObsofp4qMznI6ak0sW3Nu4F2zXcLUQIW'; // para nomes que não existem
 
 $db->prepare('DELETE FROM login_attempts WHERE created_at < ?')->execute([date('Y-m-d H:i:s', strtotime('-1 day'))]);
 $st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE ip = ? AND created_at >= ?');
@@ -28,8 +29,11 @@ $locked   = $attempts >= LOGIN_MAX_IP;
 /** Conclui o início de sessão (depois da palavra-passe e, se ativa, do código TOTP). */
 $iniciar = function (array $u) use ($db, $ip, $ipKey): void {
     session_regenerate_id(true);
-    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv']);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t'], $_SESSION['2fa_sv'], $_SESSION['csrf']); // ficha CSRF nova depois do login
     $_SESSION['uid'] = (int)$u['id'];
+    $_SESSION['inicio'] = time();
+    $_SESSION['reauth_t'] = time(); // acabou de escrever a palavra-passe
+    dispositivo_conhecido_marcar($u);
     $_SESSION['sv']  = (int)($u['session_ver'] ?? 0);
     $_SESSION['last_activity'] = time();
     $db->prepare('DELETE FROM login_attempts WHERE ip = ? OR username = ?')->execute([$ipKey, mb_strtolower($u['username'])]);
@@ -104,8 +108,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $pend !== null && isset($_POST['cod
 
     $st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ? AND username <> \'\' AND created_at >= ?');
     $st->execute([mb_strtolower(mb_substr($userIn, 0, 64)), $since]);
-    if ((int)$st->fetchColumn() >= LOGIN_MAX_UTILIZADOR) {
-        $locked = true; // muitas falhas para este utilizador, vindas de vários IPs
+    if ((int)$st->fetchColumn() >= LOGIN_MAX_UTILIZADOR && !dispositivo_conhecido($userIn)) {
+        // Muitas falhas para este utilizador, vindas de vários IPs. Não se aplica a um browser onde
+        // este utilizador já entrou (cookie de dispositivo conhecido): quem tenta adivinhar não o bloqueia
+        $locked = true;
     }
 
     if ($locked) {
@@ -114,10 +120,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $pend !== null && isset($_POST['cod
         $st = $db->prepare('SELECT * FROM users WHERE username = ?');
         $st->execute([$userIn]);
         $u = $st->fetch();
-        if ($u && (int)($u['active'] ?? 1) !== 1 && password_verify($pass, $u['password_hash'])) {
+        // Mesmo custo com ou sem utilizador: o tempo de resposta não revela se o nome existe
+        $passOk = password_verify($pass, $u ? (string)$u['password_hash'] : LOGIN_HASH_FICTICIO) && $u;
+        if ($u && (int)($u['active'] ?? 1) !== 1 && $passOk) {
             log_history('sessao_falhada', $userIn, 'Utilizador desativado; IP ' . $ip, '—');
             $error = 'Este utilizador está desativado.';
-        } elseif ($u && password_verify($pass, $u['password_hash'])) {
+        } elseif ($u && $passOk) {
             if (password_needs_rehash($u['password_hash'], PASSWORD_DEFAULT)) {
                 $db->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
                    ->execute([password_hash($pass, PASSWORD_DEFAULT), $u['id']]);

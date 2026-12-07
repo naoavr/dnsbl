@@ -16,6 +16,9 @@ if (PHP_SAPI !== 'cli') {
 require dirname(__DIR__) . '/app/bootstrap.php';
 cli_require_data_owner();
 
+if (upd_em_curso()) {
+    exit(0); // atualização a decorrer: as tarefas correm no minuto seguinte
+}
 setting_set('cron_cli_em', now()); // o Painel avisa se a tarefa cron deixar de correr
 $r = run_periodic_tasks(true);
 if (in_array('-v', $argv, true)) {

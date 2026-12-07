@@ -1,4 +1,4 @@
-/* DNSBL v2.9 — prova de trabalho dos pedidos de remoção (página pública)
+/* DNSBL v2.11 — prova de trabalho dos pedidos de remoção (página pública)
  * O browser procura um número «n» tal que SHA-256(desafio + ":" + n) comece por N bits a zero.
  * Para uma pessoa demora alguns segundos, sem dar por isso; para quem envia centenas de pedidos
  * automáticos, cada um custa o mesmo trabalho. Sem serviços de terceiros. */
@@ -80,6 +80,16 @@
     // Exposto para testes (node)
     if (typeof module !== 'undefined') { module.exports = { sha256: sha256, zeros: zeros, resolver: resolver }; return; }
 
+    // Dentro de um Web Worker (v2.11): o cálculo corre fora da página, sem a prender em telemóveis lentos
+    if (typeof document === 'undefined' && typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+        self.onmessage = function (ev) {
+            var d = ev.data || {};
+            resolver(String(d.desafio || ''), parseInt(d.bits, 10) || 20, function () {}, function (n) { self.postMessage({ n: n }); });
+        };
+        return;
+    }
+    var scriptUrl = document.currentScript ? document.currentScript.src : 'assets/pow.js';
+
     document.querySelectorAll('form[data-pow]').forEach(function (form) {
         var desafio = form.getAttribute('data-pow');
         var bits    = parseInt(form.getAttribute('data-pow-bits'), 10) || 20;
@@ -91,12 +101,21 @@
         botao.disabled = true;
         if (estado) { estado.hidden = false; }
         var t0 = Date.now();
-        resolver(desafio, bits, function () {}, function (n) {
+        var concluir = function (n) {
             campo.value = n;
             botao.disabled = false;
             if (estado) { estado.classList.add('pow-ok'); }
             if (texto) { texto.textContent = 'Verificação concluída. / Verification complete.'; }
             if (window.console) { console.log('Prova de trabalho: ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s'); }
-        });
+        };
+        var w = null;
+        try { w = new Worker(scriptUrl); } catch (e) { w = null; }
+        if (w) {
+            w.onmessage = function (ev) { concluir(String(ev.data.n)); w.terminate(); };
+            w.onerror = function () { w.terminate(); resolver(desafio, bits, function () {}, concluir); };
+            w.postMessage({ desafio: desafio, bits: bits });
+        } else {
+            resolver(desafio, bits, function () {}, concluir);
+        }
     });
 })();

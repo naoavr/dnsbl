@@ -10,6 +10,10 @@ $isHost = fn (string $v): bool => (bool)preg_match('/^(?=.{1,253}$)([a-z0-9](?:[
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $acao = (string)($_POST['acao'] ?? '');
 
+    if (in_array($acao, ['exportacao', 'token'], true)) {
+        reauth_exigir('definicoes', 'mudar a exportação da zona');
+    }
+
     if ($acao === 'gerar') {
         $r = zone_write();
         if ($r['ok']) {
@@ -94,6 +98,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         if ($form['txt_contact'] !== '' && (mb_strlen($form['txt_contact']) > 60 || preg_match('/[^\x20-\x7E]/', $form['txt_contact']))) {
             $errors[] = 'O contacto pode ter no máximo 60 caracteres, sem acentos (ex.: abuse@3rhost.pt ou https://3rhost.pt/remocao).';
+        }
+        if (!$errors) {
+            $cortado = false;
+            zone_compose_txt($form['default_txt'], true, $form['txt_contact'], $form['zone'], $cortado);
+            if ($cortado) {
+                $errors[] = 'O texto de rejeição com o contacto não cabe num registo TXT (cerca de 250 caracteres, contando 15 por cada $): encurte o texto ou o contacto.';
+            }
         }
         if (!ctype_digit($form['min_prefix']) || (int)$form['min_prefix'] < 8 || (int)$form['min_prefix'] > 32) {
             $errors[] = 'O tamanho máximo de rede tem de estar entre /8 e /32.';
@@ -309,6 +320,11 @@ $zonaLocal = strpos(str_replace('\\', '/', $zoneFile), APP_ROOT . '/') !== 0;
                         <?php endforeach; ?>
                     </ul>
                     <p class="muted small">Versão atual da zona: <?= (int)setting('zone_built_seq', '0') ?>. A consulta é feita diretamente a cada servidor (UDP 53).</p>
+                    <?php if (!empty($health['delegacao']['aviso'])): ?>
+                        <p class="note note-warn small"><?= h($health['delegacao']['aviso']) ?></p>
+                    <?php elseif (!empty($health['delegacao']['ns'])): ?>
+                        <p class="muted small">Delegação vista de fora: <?= h(implode(', ', $health['delegacao']['ns'])) ?> (coincide com as Definições).</p>
+                    <?php endif; ?>
                 <?php endif; ?>
             </div>
         </section>

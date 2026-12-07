@@ -9,6 +9,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $acao = (string)($_POST['acao'] ?? '');
 
     if ($acao === 'config') {
+        reauth_exigir('denuncias', 'mudar a caixa de denúncias');
         $v = [
             'den_ativa'      => !empty($_POST['den_ativa']) ? '1' : '0',
             'den_host'       => trim((string)($_POST['den_host'] ?? '')),
@@ -24,7 +25,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!ctype_digit($v['den_port']) || (int)$v['den_port'] < 1 || (int)$v['den_port'] > 65535) $errs[] = 'Porta inválida.';
         if (!in_array($v['den_seguranca'], ['ssl', 'tls', 'nenhuma'], true)) $errs[] = 'Segurança inválida.';
         elseif ($v['den_seguranca'] === 'nenhuma' && $v['den_host'] !== '' && !servidor_local($v['den_host'])) $errs[] = 'A segurança POP3 tem de ser SSL/TLS ou STARTTLS (só um servidor local, 127.0.0.1, pode usar «Nenhuma»).';
-        if ($v['den_servidores'] === '') $errs[] = 'Indique os nomes dos seus servidores de correio (ex.: *.3rhost.pt).';
+        $erroPad = null;
+        $padOk = servidores_padroes_validar($v['den_servidores'], $erroPad);
+        if ($padOk === null) {
+            $errs[] = $erroPad;
+        } else {
+            $v['den_servidores'] = $padOk;
+        }
         if ($v['den_ativa'] === '1' && ($v['den_host'] === '' || $v['den_user'] === '')) $errs[] = 'Para ativar, indique o servidor e o utilizador da caixa.';
         if (!$errs) {
             // A palavra-passe guardada só serve para o servidor e utilizador onde foi escrita (ver Alertas)
@@ -105,12 +112,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $grupos = $db->query("SELECT ip, COUNT(*) n, MIN(received_at) primeira, MAX(received_at) ultima,
-        GROUP_CONCAT(DISTINCT reporter) quem, MAX(ptr) ptr
+        GROUP_CONCAT(DISTINCT reporter) quem, MAX(ptr) ptr, GROUP_CONCAT(DISTINCT dominio) dominios
     FROM reports WHERE status = 'pendente' GROUP BY ip ORDER BY n DESC, ultima DESC LIMIT 100")->fetchAll();
+$totalPendentes = den_pendentes();
+// Denúncias por domínio responsável nos últimos 30 dias (abusos repetidos da mesma conta ou domínio)
+$porDominio = [];
+$stD = $db->prepare("SELECT dominio, COUNT(*) n FROM reports WHERE dominio <> '' AND received_at >= ? GROUP BY dominio");
+$stD->execute([date('Y-m-d H:i:s', strtotime('-30 days'))]);
+foreach ($stD as $row) {
+    $porDominio[$row['dominio']] = (int)$row['n'];
+}
 $assuntos = $db->prepare("SELECT spam_subject, spam_from FROM reports WHERE ip = ? AND status = 'pendente' ORDER BY id DESC LIMIT 3");
 $tratadas = $db->query("SELECT * FROM reports WHERE status <> 'pendente' ORDER BY id DESC LIMIT 100")->fetchAll();
 $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'Ignorado'], 'fornecedor' => ['ok', 'Fornecedor protegido'],
-            'ja_bloqueado' => ['neutral', 'Já estava bloqueado'], 'erro' => ['warn', 'Não processada'], 'proprio' => ['ok', 'Servidor próprio']];
+            'ja_bloqueado' => ['neutral', 'Já estava bloqueado'], 'erro' => ['warn', 'Não processada'], 'proprio' => ['ok', 'Servidor próprio'],
+            'repetida' => ['neutral', 'Repetida']];
 ?>
 <?php if (setting('den_erro') !== ''): ?>
     <div class="alert alert-error">Última leitura da caixa falhou: <?= h(setting('den_erro')) ?></div>
@@ -127,7 +143,7 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                 <p class="muted">Spam reencaminhado como anexo pelos clientes<?= setting('den_em') !== '' ? ' · lida em ' . h(fmt_dt(setting('den_em'))) : '' ?></p>
             </div>
             <nav class="tabs" aria-label="Estado">
-                <a class="tab<?= $aba === 'pendentes' ? ' is-active' : '' ?>" href="<?= h(url('denuncias')) ?>">Pendentes<?= $grupos ? ' (' . count($grupos) . ')' : '' ?></a>
+                <a class="tab<?= $aba === 'pendentes' ? ' is-active' : '' ?>" href="<?= h(url('denuncias')) ?>">Pendentes<?= $totalPendentes ? ' (' . $totalPendentes . ')' : '' ?></a>
                 <a class="tab<?= $aba === 'tratadas' ? ' is-active' : '' ?>" href="<?= h(url('denuncias', ['aba' => 'tratadas'])) ?>">Tratadas</a>
             </nav>
         </header>
@@ -148,8 +164,11 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                     <dl class="stats">
                         <div><dt>Denunciado por</dt><dd class="cell-wrap"><?= h(str_replace(',', ', ', (string)$g['quem'])) ?></dd></div>
                         <?php if ($og = origem_ip((string)$g['ip'])): ?><div><dt>Origem</dt><dd><?= h(pais_nome($og['pais'])) ?> · AS<?= (int)$og['asn'] ?> <?= h($og['operador']) ?></dd></div><?php endif; ?>
-                        <?php $gPtr = $g['ptr'] !== '' ? (string)$g['ptr'] : (string)(ip_ptr($g['ip']) ?? ''); ?>
-                        <div><dt>Nome reverso</dt><dd class="mono small"><?= h($gPtr !== '' ? $gPtr : 'sem PTR') ?></dd></div>
+                        <?php $gPtr = $g['ptr'] !== '-' ? (string)$g['ptr'] : ''; ?>
+                        <div><dt>Nome reverso</dt><dd class="mono small"><?= h($g['ptr'] === '' ? 'por verificar (tarefa cron)' : ($gPtr !== '' ? $gPtr : 'sem PTR')) ?></dd></div>
+                        <?php foreach (array_filter(explode(',', (string)$g['dominios'])) as $dom): ?>
+                            <div><dt>Domínio responsável</dt><dd class="mono small"><?= h($dom) ?><span class="muted"> · <?= (int)($porDominio[$dom] ?? 0) ?> <?= (int)($porDominio[$dom] ?? 0) === 1 ? 'denúncia' : 'denúncias' ?> em 30 dias</span></dd></div>
+                        <?php endforeach; ?>
                         <?php foreach ($ex as $x): ?>
                             <div><dt>Mensagem</dt><dd class="cell-wrap"><?= h($x['spam_subject'] !== '' ? $x['spam_subject'] : '(sem assunto)') ?><div class="muted small"><?= h($x['spam_from']) ?></div></dd></div>
                         <?php endforeach; ?>
@@ -164,8 +183,8 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <span>Expiração</span>
                             <select name="expira"><?php foreach (expiry_options() as $k => $v): if ($k === 'data') continue; ?><option value="<?= h($k) ?>"<?= $k === '30d' ? ' selected' : '' ?>><?= h($v) ?></option><?php endforeach; ?></select>
                         </label>
-                        <label class="check" style="align-self:flex-end"><input type="checkbox" name="mesmo_assim" value="1"> <span>Bloquear mesmo assim<span class="muted small"> (ignora os avisos)</span></span></label>
-                        <div class="form-actions" style="align-self:flex-end">
+                        <label class="check fim"><input type="checkbox" name="mesmo_assim" value="1"> <span>Bloquear mesmo assim<span class="muted small"> (ignora os avisos)</span></span></label>
+                        <div class="form-actions fim">
                             <button class="btn btn-primary" type="submit" name="acao" value="bloquear"><?= icon('ban') ?>Bloquear</button>
                             <button class="btn btn-ghost" type="submit" name="acao" value="ignorar">Ignorar</button>
                         </div>

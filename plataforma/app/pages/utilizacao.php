@@ -87,7 +87,7 @@ $pct = (int)$t24['q'] > 0 ? round($t24['b'] / $t24['q'] * 100, 1) : 0;
             <h2>Consultas nas últimas 24 horas</h2>
             <div class="feature-number"><?= h(fmt_num($t24['q'])) ?></div>
             <p><?= h(fmt_num($t24['b'])) ?> bloqueadas (<?= h(str_replace('.', ',', (string)$pct)) ?>%) · <?= (int)$t24['f'] ?> <?= (int)$t24['f'] === 1 ? 'fonte' : 'fontes' ?></p>
-            <p class="small" style="margin-top:8px">7 dias: <?= h(fmt_num($t7['q'])) ?> consultas, <?= h(fmt_num($t7['b'])) ?> bloqueadas</p>
+            <p class="small mt-8">7 dias: <?= h(fmt_num($t7['q'])) ?> consultas, <?= h(fmt_num($t7['b'])) ?> bloqueadas</p>
             <?php if (setting('consultas_em') !== ''): ?><p class="small">Lido em <?= h(fmt_dt(setting('consultas_em'))) ?></p><?php endif; ?>
         </div>
         <?= chart_spark(array_values($sd)) ?>

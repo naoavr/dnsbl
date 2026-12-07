@@ -13,6 +13,7 @@ if (!empty($estado['ultimo']['id']) && setting('ssl_ultimo_registado') !== $esta
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    reauth_exigir('ssl', 'mexer no certificado');
     $acao = (string)($_POST['acao'] ?? '');
     try {
         switch ($acao) {
@@ -31,11 +32,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
 
             case 'carregar':
+                // Antes de mexer em upload/: com outra operação em curso, não grava a chave nem estraga a outra
+                if (ssl_pedido_pendente() !== null) {
+                    throw new RuntimeException('Já há uma operação em curso. Aguarde que termine.');
+                }
                 $files = ['certificado' => true, 'chave' => true, 'cadeia' => false];
                 $up = ssl_dir('upload');
                 foreach (glob($up . '/*') ?: [] as $old) {
                     @unlink($old);
                 }
+                try {
                 foreach ($files as $campo => $obrigatorio) {
                     $f = $_FILES[$campo] ?? null;
                     $err = (int)($f['error'] ?? UPLOAD_ERR_NO_FILE);
@@ -59,6 +65,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     @chmod($dest, 0600);
                 }
                 ssl_pedir(['acao' => 'carregar']);
+                } catch (Throwable $e) {
+                    // A chave privada nunca fica esquecida na pasta do site
+                    foreach (glob($up . '/*') ?: [] as $old) {
+                        @unlink($old);
+                    }
+                    throw $e;
+                }
                 log_history('ssl_pedido', setting('zone'), 'Instalar certificado próprio');
                 break;
 
@@ -92,7 +105,9 @@ $modo   = (string)($estado['modo'] ?? 'nenhum');
 $ultimo = $estado['ultimo'] ?? null;
 $dias   = $cert ? (int)$cert['dias'] : null;
 $modos  = ['nenhum' => 'Sem certificado', 'letsencrypt' => "Let's Encrypt", 'proprio' => 'Certificado próprio'];
-$agenteParado = $pendente !== null && $pendente > 30;
+$emCurso = ssl_em_curso();
+// Pedido por ler há mais de 30 s, ou operação em curso há mais do tempo máximo do serviço (15 minutos)
+$agenteParado = $pendente !== null && ($emCurso === null ? $pendente > 30 : $pendente > 960);
 ?>
 <?php if ($estado === null): ?>
     <div class="alert alert-warn">
@@ -104,10 +119,10 @@ $agenteParado = $pendente !== null && $pendente > 30;
 <?php if ($pendente !== null): ?>
     <div class="alert <?= $agenteParado ? 'alert-error' : 'alert-warn' ?>" <?= $agenteParado ? '' : 'data-auto-refresh="3"' ?>>
         <?php if ($agenteParado): ?>
-            O pedido está à espera há <?= (int)$pendente ?> segundos e o agente SSL não respondeu. Confirme no servidor:
+            <?= $emCurso ? 'A operação está em curso há ' . (int)$pendente . ' segundos, mais do que o tempo máximo.' : 'O pedido está à espera há ' . (int)$pendente . ' segundos e o agente SSL não respondeu.' ?> Confirme no servidor:
             <code>systemctl status dnsbl-ssl.path</code>
         <?php else: ?>
-            A executar a operação no servidor… Esta página atualiza sozinha.
+            <?= $emCurso && ($emCurso['acao'] ?? '') !== '' ? 'A executar: ' . h(ssl_acao_label((string)$emCurso['acao'])) . ' (há ' . (int)$pendente . ' s)…' : 'A executar a operação no servidor…' ?> Esta página atualiza sozinha.
         <?php endif; ?>
     </div>
 <?php endif; ?>
@@ -257,7 +272,7 @@ $agenteParado = $pendente !== null && $pendente > 30;
             <h2>Remover certificado</h2>
             <p class="muted">O site volta a funcionar só por HTTP</p>
         </div>
-        <form method="post" action="<?= h(url('ssl')) ?>" data-confirm="Remover o certificado? O site passa a funcionar só por HTTP. Browsers que já visitaram o site por HTTPS podem continuar a exigi-lo durante algum tempo (HSTS).">
+        <form method="post" action="<?= h(url('ssl')) ?>" data-confirm="Remover o certificado? O site passa a funcionar só por HTTP. Com o HTTPS obrigatório ativo, os browsers que já visitaram o site por HTTPS podem continuar a exigi-lo até um ano (HSTS).">
             <?= csrf_field() ?><input type="hidden" name="acao" value="remover">
             <button class="btn btn-ghost" type="submit"<?= $pendente !== null ? ' disabled' : '' ?>><?= icon('trash') ?>Remover</button>
         </form>

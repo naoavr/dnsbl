@@ -44,7 +44,7 @@ function upd_requirements(): array
 /** Ficheiros do pacote que nunca são instalados. */
 function upd_skip(string $rel): bool
 {
-    if ($rel === 'config/config.php' || $rel === 'config/segredos.key') {
+    if ($rel === 'config/config.php' || strpos($rel, 'config/segredos.key') === 0) {
         return true; // a chave dos segredos nunca vem num pacote nem é substituída
     }
     if (strpos($rel, 'data/') === 0) {
@@ -59,6 +59,11 @@ function upd_safe_rel(string $name): ?string
     $n = str_replace('\\', '/', $name);
     if ($n === '' || $n[0] === '/' || strpos($n, "\0") !== false || strpos($n, ':') !== false
         || preg_match('#(^|/)\.\.(/|$)#', $n)) {
+        return null;
+    }
+    // Caminhos com «./» ou «//» são recusados: escapariam à lista de ficheiros protegidos (config.php, chave, dados)
+    $norm = implode('/', array_filter(explode('/', $n), fn ($p) => $p !== '' && $p !== '.'));
+    if ($norm !== $n) {
         return null;
     }
     return $n;
@@ -170,7 +175,7 @@ function upd_backup_code(): string
         }
         $path = str_replace('\\', '/', $f->getPathname());
         $rel  = substr($path, strlen($base));
-        if (strpos($rel, 'data/') === 0 || $rel === 'config/segredos.key' || str_ends_with($rel, '.tmp')) {
+        if (strpos($rel, 'data/') === 0 || strpos($rel, 'config/segredos.key') === 0 || str_ends_with($rel, '.tmp')) {
             continue; // a chave dos segredos não sai do servidor nas cópias transferíveis
         }
         $z->addFile($f->getPathname(), $rel);
@@ -191,6 +196,73 @@ function upd_backup_db(): string
         throw new RuntimeException('Não foi possível criar a cópia de segurança da base de dados.');
     }
     return $file;
+}
+
+/** Marca de atualização em curso (modo de manutenção): index.php responde 503 e o cron não corre. */
+function upd_marca(): string
+{
+    return APP_ROOT . '/data/.atualizacao-em-curso';
+}
+
+/** Há uma atualização a decorrer agora (marca presente e bloqueio ocupado)? */
+function upd_em_curso(): bool
+{
+    if (!is_file(upd_marca())) {
+        return false;
+    }
+    $l = @fopen(APP_ROOT . '/data/.atualizacao.lock', 'c');
+    if (!$l) {
+        return false;
+    }
+    $livre = flock($l, LOCK_EX | LOCK_NB);
+    if ($livre) {
+        flock($l, LOCK_UN);
+    }
+    fclose($l);
+    return !$livre;
+}
+
+/** Atualização interrompida (marca presente sem atualização a decorrer): devolve o nome da cópia do código, ou null. */
+function upd_interrompida(): ?string
+{
+    if (!is_file(upd_marca()) || upd_em_curso()) {
+        return null;
+    }
+    return trim((string)@file_get_contents(upd_marca())) ?: '?';
+}
+
+/**
+ * Ficheiros de código (php, js, css) que não existem no pacote novo (em app/, assets/, bin/, public/ e os .php da raiz):
+ * são apagados depois de instalar, para não ficarem pontos de entrada antigos esquecidos.
+ * Nunca toca em config/ nem em data/.
+ */
+function upd_obsoletos(array $novos): array
+{
+    $out = [];
+    $base = rtrim(str_replace('\\', '/', APP_ROOT), '/') . '/';
+    foreach (['app', 'assets', 'bin', 'public'] as $dir) {
+        if (!is_dir(APP_ROOT . '/' . $dir)) {
+            continue;
+        }
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(APP_ROOT . '/' . $dir, FilesystemIterator::SKIP_DOTS));
+        foreach ($it as $f) {
+            if (!$f->isFile() || $f->isLink()) {
+                continue;
+            }
+            $rel = substr(str_replace('\\', '/', $f->getPathname()), strlen($base));
+            // Só código (php, js, css): imagens e ficheiros próprios (ex.: um logótipo em assets/) ficam
+            if (!isset($novos[$rel]) && preg_match('/\.(php|js|css)$/', $rel)) {
+                $out[] = $rel;
+            }
+        }
+    }
+    foreach (glob(APP_ROOT . '/*.php') ?: [] as $f) {
+        $rel = basename($f);
+        if (!isset($novos[$rel]) && !is_link($f)) {
+            $out[] = $rel;
+        }
+    }
+    return $out;
 }
 
 /** Verifica se todos os ficheiros podem ser escritos, antes de mexer em qualquer um. */
@@ -241,8 +313,17 @@ function upd_apply(string $zipPath, array $info, bool $backup = true): array
         }
 
         if ($backup) {
+            // Espaço livre: as cópias e o pacote precisam de pelo menos o dobro do tamanho da base de dados
+            global $CONFIG;
+            $precisa = 2 * (int)@filesize((string)($CONFIG['db_path'] ?? '')) + 3 * (int)@filesize($zipPath) + 20 * 1024 * 1024;
+            $livre = @disk_free_space(APP_ROOT);
+            if ($livre !== false && $livre < $precisa) {
+                $out['error'] = 'Pouco espaço livre no disco (' . fmt_bytes((int)$livre) . '; são precisos cerca de ' . fmt_bytes($precisa) . '). Nada foi alterado.';
+                return $out;
+            }
             $out['code_backup'] = upd_backup_code();
             $out['db_backup']   = upd_backup_db();
+            @file_put_contents(upd_marca(), basename($out['code_backup']));
         }
 
         $z = new ZipArchive();
@@ -257,8 +338,13 @@ function upd_apply(string $zipPath, array $info, bool $backup = true): array
                 }
                 $target = APP_ROOT . '/' . $rel;
                 $dir = dirname($target);
-                if (!is_dir($dir) && !@mkdir($dir, 0755, true)) {
-                    throw new RuntimeException("Não foi possível criar a pasta de {$rel}.");
+                if (!is_dir($dir)) {
+                    $antes = umask(0022); // pastas do código legíveis pelo servidor web
+                    $okDir = @mkdir($dir, 0755, true);
+                    umask($antes);
+                    if (!$okDir) {
+                        throw new RuntimeException("Não foi possível criar a pasta de {$rel}.");
+                    }
                 }
                 $isNew = !file_exists($target);
                 $tmp = $target . '.atualizacao.tmp';
@@ -279,6 +365,16 @@ function upd_apply(string $zipPath, array $info, bool $backup = true): array
             $z->close();
         }
 
+        // Ficheiros que deixaram de existir na versão nova (a cópia do código feita antes permite repor)
+        if ($backup) {
+            foreach (upd_obsoletos($info['files']) as $rel) {
+                @unlink(APP_ROOT . '/' . $rel);
+                $d = dirname(APP_ROOT . '/' . $rel);
+                while ($d !== APP_ROOT && strpos($d, APP_ROOT . '/') === 0 && @rmdir($d)) {
+                    $d = dirname($d);
+                }
+            }
+        }
         if (function_exists('opcache_reset')) {
             @opcache_reset();
         }
@@ -305,6 +401,9 @@ function upd_apply(string $zipPath, array $info, bool $backup = true): array
             }
         }
     } finally {
+        if ($backup) {
+            @unlink(upd_marca());
+        }
         @flock($lock, LOCK_UN);
         @fclose($lock);
     }

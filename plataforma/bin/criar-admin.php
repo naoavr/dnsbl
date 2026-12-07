@@ -44,7 +44,13 @@ $st = $db->prepare('SELECT id FROM users WHERE username = ?');
 $st->execute([$user]);
 $hash = password_hash($p1, PASSWORD_DEFAULT);
 
-if ($id = $st->fetchColumn()) {
+$sc = $db->prepare('SELECT username FROM users WHERE lower(username) = lower(?) AND username <> ?');
+$sc->execute([$user, $user]);
+if (!($id = $st->fetchColumn()) && ($outro = $sc->fetchColumn()) !== false) {
+    fwrite(STDERR, "Já existe o utilizador «{$outro}» (só muda em maiúsculas/minúsculas). Use esse nome.\n");
+    exit(1);
+}
+if ($id) {
     // Termina também as sessões abertas deste utilizador (v2.7)
     $db->prepare('UPDATE users SET password_hash = ?, session_ver = session_ver + 1 WHERE id = ?')->execute([$hash, $id]);
     log_history('palavra_passe_alterada', $user, 'Redefinida na linha de comandos; sessões abertas terminadas');

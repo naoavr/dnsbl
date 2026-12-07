@@ -6,6 +6,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $acao = (string)($_POST['acao'] ?? '');
 
     if ($acao === 'guardar') {
+        reauth_exigir('alertas', 'mudar o servidor de email');
         $v = [
             'smtp_host'      => trim((string)($_POST['smtp_host'] ?? '')),
             'smtp_port'      => trim((string)($_POST['smtp_port'] ?? '')),
@@ -152,11 +153,14 @@ $val = fn (string $k) => h($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST
             <div class="card-body">
                 <dl class="stats">
                     <div><dt>Servidor DNS sem serviço</dt><dd>no início e quando recupera</dd></div>
-                    <div><dt>Certificado SSL</dt><dd>a 14, 7, 3 e 1 dias do fim</dd></div>
+                    <div><dt>Certificado SSL</dt><dd>a 14, 7, 3 e 1 dias do fim, no próprio dia e quando expira</dd></div>
                     <div><dt>Erro na geração da zona</dt><dd>no início e quando resolve</dd></div>
                     <div><dt>Nova versão no GitHub</dt><dd>uma vez por versão</dd></div>
                     <div><dt>Cópia diária falhada</dt><dd>uma vez por erro</dd></div>
+                    <div><dt>Denúncias novas</dt><dd>no máximo uma vez por hora</dd></div>
+                    <div><dt>Pedidos de remoção novos</dt><dd>resumo, no máximo uma vez por hora</dd></div>
                 </dl>
+                <p class="muted small">Os alertas são enviados pela tarefa cron. Depois de uma falha de envio, ficam 15 minutos em pausa.</p>
             </div>
         </section>
     </div>

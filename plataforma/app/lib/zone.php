@@ -24,14 +24,19 @@ function zone_txt(string $s, bool $keepDollar = false): string
  * para pedidos de remoção. Mantém o total abaixo dos 255 caracteres de um TXT,
  * contando com a expansão de cada $ para um IP (até 15 caracteres).
  */
-function zone_compose_txt(string $text, bool $keepDollar): string
+function zone_compose_txt(string $text, bool $keepDollar, ?string $contacto = null, ?string $zona = null, ?bool &$cortado = null): string
 {
-    $contact = zone_txt(setting('txt_contact'));
+    $contact = zone_txt($contacto ?? setting('txt_contact'));
     $suffix  = $contact !== '' ? ' - contacto: ' . $contact : '';
-    $text    = str_replace('{zona}', setting('zone'), $text);
+    $text    = str_replace('{zona}', $zona ?? setting('zone'), $text);
     $body    = zone_txt($text, $keepDollar);
-    $max     = 250 - strlen($suffix) - 14 * substr_count($body, '$');
-    $body    = rtrim(substr($body, 0, max(20, $max)));
+    $max     = max(20, 250 - strlen($suffix) - 14 * substr_count($body, '$'));
+    $cortado = strlen($body) > $max;
+    if ($cortado) {
+        // Corta no fim da última palavra que cabe e assinala com «...»
+        $body = substr($body, 0, $max - 3);
+        $body = rtrim((string)preg_replace('/\s+\S*$/', '', $body)) . '...';
+    }
     return $body . $suffix;
 }
 
@@ -129,8 +134,9 @@ function zone_build(PDO $db, int $version = 0): array
 
 /**
  * Regista que os dados mudaram e a zona tem de ser gerada.
- * Chamar ANTES de alterar entradas, protegidos ou definições: se o pedido
- * falhar a meio, o cron deteta a diferença e gera a zona.
+ * Chamar ANTES de alterar entradas, protegidos ou definições (se o pedido falhar a meio,
+ * o cron deteta a diferença) e DEPOIS também: zone_write_flash() e entries_add() voltam a
+ * marcar, para que uma geração feita entre a marca e a alteração não deixe a alteração de fora.
  */
 function zone_mark_dirty(): void
 {
@@ -166,16 +172,30 @@ function zone_write(): array
         }
         flock($lock, LOCK_EX);
         try {
-            settings_all(true);
-            $seq  = (int)setting('zone_change_seq', '0');
-            $z    = zone_build($db, $seq);
+            // Leitura coerente: a versão e os dados lidos no mesmo instantâneo da base de dados
+            $trans = !$db->inTransaction();
+            if ($trans) {
+                $db->beginTransaction();
+            }
+            try {
+                settings_all(true);
+                $seq = (int)$db->query("SELECT value FROM settings WHERE key = 'zone_change_seq'")->fetchColumn();
+                $z   = zone_build($db, $seq);
+            } finally {
+                if ($trans) {
+                    $db->commit();
+                }
+            }
             $file = setting('zone_file');
             if ($file === '') {
                 throw new RuntimeException('O caminho do ficheiro da zona não está definido.');
             }
             $dir = dirname($file);
-            if (!is_dir($dir) && !@mkdir($dir, 0755, true)) {
-                throw new RuntimeException("Não foi possível criar a pasta {$dir}.");
+            if (!is_dir($dir)) {
+                if (!@mkdir($dir, 0755, true)) {
+                    throw new RuntimeException("Não foi possível criar a pasta {$dir}.");
+                }
+                @chmod($dir, 0755); // o rbldnsd tem de entrar na pasta (a umask do PHP é 0027)
             }
             $tmp = $dir . '/.' . basename($file) . '.' . getmypid() . '.tmp';
             if (@file_put_contents($tmp, $z['content'], LOCK_EX) === false) {
@@ -206,9 +226,28 @@ function zone_write(): array
     }
 }
 
+/** Versão gravada no ficheiro da zona (linha «127.0.0.3 … versao N»), ou null se não se conseguir ler. */
+function zone_versao_ficheiro(string $file): ?int
+{
+    $f = @fopen($file, 'rb');
+    if (!$f) {
+        return null;
+    }
+    $v = null;
+    for ($i = 0; $i < 40 && ($l = fgets($f, 1024)) !== false; $i++) {
+        if (preg_match('/^127\.0\.0\.3 :127\.0\.0\.3:versao (\d+)/', $l, $m)) {
+            $v = (int)$m[1];
+            break;
+        }
+    }
+    fclose($f);
+    return $v;
+}
+
 /** Gera a zona e acrescenta uma mensagem flash em caso de erro. */
 function zone_write_flash(): void
 {
+    zone_mark_dirty();
     $r = zone_write();
     if (!$r['ok']) {
         flash('error', 'As alterações foram guardadas, mas a zona não foi gerada: ' . $r['error']);

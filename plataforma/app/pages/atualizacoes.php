@@ -6,11 +6,17 @@ $pending = upd_pending_path();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $acao = (string)($_POST['acao'] ?? '');
+    if (in_array($acao, ['enviar', 'gh_descarregar', 'gh_config', 'instalar', 'repor'], true)) {
+        reauth_exigir('atualizacoes', 'instalar ou configurar atualizações');
+    }
 
     if ($acao === 'enviar') {
         $f = $_FILES['pacote'] ?? null;
         $err = (int)($f['error'] ?? UPLOAD_ERR_NO_FILE);
-        if ($err === UPLOAD_ERR_INI_SIZE || $err === UPLOAD_ERR_FORM_SIZE) {
+        if (is_file($pending)) {
+            // Um segundo envio (outro separador ou outro administrador) não substitui o pacote em revisão
+            flash('error', 'Já há um pacote carregado à espera de instalação. Instale-o ou cancele-o antes de enviar outro.');
+        } elseif ($err === UPLOAD_ERR_INI_SIZE || $err === UPLOAD_ERR_FORM_SIZE) {
             flash('error', 'O ficheiro é maior do que o PHP do site permite (upload_max_filesize).');
         } elseif ($err !== UPLOAD_ERR_OK || !is_uploaded_file((string)$f['tmp_name'])) {
             flash('error', 'Escolha o ZIP da nova versão.');
@@ -82,6 +88,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $info = is_file($pending) ? upd_inspect($pending) : ['ok' => false, 'error' => 'Não há nenhum pacote carregado.'];
         if (!$info['ok']) {
             flash('error', $info['error']);
+        } elseif (!hash_equals((string)$info['sha256'], (string)($_POST['sha256'] ?? ''))) {
+            // O pacote mudou depois de ter sido mostrado (outro envio): instala-se só o que foi revisto
+            flash('error', 'O pacote carregado já não é o que estava a ver (SHA-256 diferente). Reveja-o de novo antes de instalar.');
         } elseif (version_compare($info['version'], APP_VERSION, '<')) {
             flash('error', "O pacote é da versão {$info['version']}, mais antiga do que a instalada (" . APP_VERSION . '). Para voltar atrás, use uma cópia de segurança.');
         } else {
@@ -112,6 +121,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $info = upd_inspect($path);
             if (!$info['ok']) {
                 flash('error', $info['error']);
+            } elseif (version_compare($info['version'], '2.7', '<')) {
+                // Anterior à verificação em dois passos e aos segredos cifrados: incompatível com a base de dados atual
+                flash('error', "A cópia é da versão {$info['version']}, anterior à v2.7 (verificação em dois passos e segredos cifrados), e já não é compatível com a base de dados.");
             } else {
                 $from = APP_VERSION;
                 $r = upd_apply($path, $info);
@@ -252,7 +264,7 @@ $ghNova  = gh_update_available();
                     <div class="form-actions">
                         <?php if ($cmp >= 0): ?>
                         <form method="post" action="<?= h(url('atualizacoes')) ?>" data-confirm="Instalar a versão <?= h($pend['version']) ?>? É feita antes uma cópia do código e da base de dados.">
-                            <?= csrf_field() ?><input type="hidden" name="acao" value="instalar">
+                            <?= csrf_field() ?><input type="hidden" name="acao" value="instalar"><input type="hidden" name="sha256" value="<?= h($pend['sha256']) ?>">
                             <button class="btn btn-primary" type="submit"><?= icon('download') ?>Instalar v<?= h($pend['version']) ?></button>
                         </form>
                         <?php endif; ?>
@@ -316,7 +328,7 @@ $ghNova  = gh_update_available();
                     <td class="nowrap"><?= h(fmt_bytes($b['size'])) ?></td>
                     <td class="mono small"><?= h($b['file']) ?></td>
                     <td class="right">
-                        <form method="post" action="<?= h(url('atualizacoes')) ?>" class="inline" data-confirm="Repor a versão <?= h($b['version']) ?>? A versão atual fica guardada como cópia. A base de dados não é alterada.">
+                        <form method="post" action="<?= h(url('atualizacoes')) ?>" class="inline" data-confirm="Repor a versão <?= h($b['version']) ?>? A versão atual fica guardada como cópia. A base de dados não é alterada<?= version_compare($b['version'], APP_VERSION, '<') ? ': atenção, é uma versão mais antiga, sem as correções das versões seguintes' : '' ?>.">
                             <?= csrf_field() ?><input type="hidden" name="acao" value="repor"><input type="hidden" name="ficheiro" value="<?= h($b['file']) ?>">
                             <button class="btn btn-ghost btn-sm" type="submit"<?= $req['zip'] ? '' : ' disabled' ?>><?= icon('undo') ?>Repor</button>
                         </form>

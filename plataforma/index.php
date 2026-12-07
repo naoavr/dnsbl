@@ -12,6 +12,7 @@ $routes = [
     'historico'  => ['file' => 'historico',  'title' => 'Histórico',           'group' => 'Ferramentas'],
     'definicoes' => ['file' => 'definicoes', 'title' => 'Definições',          'group' => 'Sistema'],
     'conta'      => ['file' => 'conta',      'title' => 'A minha conta', 'group' => 'Conta', 'nav' => ''],
+    'reautenticar' => ['file' => 'reautenticar', 'title' => 'Confirmar identidade', 'group' => 'Conta', 'nav' => ''],
     'atualizacoes' => ['file' => 'atualizacoes', 'title' => 'Atualizações',      'group' => 'Sistema'],
     'ssl'          => ['file' => 'ssl',          'title' => 'Certificado SSL',   'group' => 'Sistema'],
     'utilizacao'   => ['file' => 'utilizacao',   'title' => 'Utilização',        'group' => 'Ferramentas'],
@@ -25,11 +26,25 @@ $routes = [
     'copias'       => ['file' => 'copias',       'title' => 'Cópias de segurança', 'group' => 'Sistema'],
 ];
 
-$p = (string)($_GET['p'] ?? 'painel');
+$p = is_string($_GET['p'] ?? null) ? $_GET['p'] : 'painel';
+
+// Atualização a decorrer: durante a troca dos ficheiros o site responde «em manutenção»
+if (upd_em_curso()) {
+    http_response_code(503);
+    header('Retry-After: 30');
+    exit('<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Em atualização</title><meta http-equiv="refresh" content="15"></head><body><h1>A DNSBL está a ser atualizada</h1><p>Volte a tentar dentro de alguns segundos.</p></body></html>');
+}
 
 // Endereço curto da página pública: https://site/verificar
 $caminho = (string)parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
-if (rtrim($caminho, '/') === rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/') . '/verificar') {
+$baseVerificar = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/') . '/verificar';
+if ($caminho === $baseVerificar . '/') {
+    // Com a barra no fim, os caminhos relativos (estilos, prova de trabalho, formulário) deixariam de funcionar
+    $qs = (string)($_SERVER['QUERY_STRING'] ?? '');
+    header('Location: ' . $baseVerificar . ($qs !== '' ? '?' . $qs : ''), true, 301);
+    exit;
+}
+if ($caminho === $baseVerificar) {
     $p = 'verificar';
 }
 
@@ -50,7 +65,7 @@ if ($p === 'instalar') {
 }
 
 if ($p === 'logout') {
-    csrf_check();
+    csrf_check(true); // só aqui se aceita a ficha no endereço (?t=), usada pelo link «Terminar sessão»
     $_SESSION = [];
     session_regenerate_id(true);
     session_destroy();

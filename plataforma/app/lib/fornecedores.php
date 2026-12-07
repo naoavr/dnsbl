@@ -14,7 +14,8 @@ defined('APP_ROOT') || exit;
 
 const FORNECEDORES_TTL     = 86400;  // atualização diária
 const SPF_MAX_CONSULTAS    = 40;     // consultas DNS por fornecedor (inclui os «include»)
-const FORNECEDORES_REDUCAO = 0.70;   // uma leitura com menos de 70 % dos endereços anteriores fica suspensa
+const FORNECEDORES_REDUCAO = 0.70;
+const FORNECEDOR_MAX_PREFIXO = 12;   // fornecedores acrescentados: redes maiores que /12 são ignoradas   // uma leitura com menos de 70 % dos endereços anteriores fica suspensa
 
 /**
  * Modo estrito (atualização dos fornecedores): uma consulta DNS que falhe (tempo esgotado, SERVFAIL, …)
@@ -224,13 +225,21 @@ function fornecedor_atualizar(array $p, bool $aceitarReducao = false): int
     } finally {
         spf_estrito(false);
     }
+    $grandes = [];
+    $acrescentado = empty($p['builtin']);
     foreach ($lidas as $c) {
         $r = ip_parse((string)$c);
         if (!$r || $r['prefix'] < 8 || ip_reserved_match($r)) {
             continue;
         }
+        // Fornecedores acrescentados: quem controla o SPF não pode tornar uma rede enorme impossível de bloquear
+        if ($acrescentado && $r['prefix'] < FORNECEDOR_MAX_PREFIXO) {
+            $grandes[] = $r['cidr'];
+            continue;
+        }
         $redes[$r['cidr']] = $r;
     }
+    $avisoGrandes = $grandes ? 'Redes maiores que /' . FORNECEDOR_MAX_PREFIXO . ' ignoradas: ' . implode(', ', array_slice($grandes, 0, 5)) . (count($grandes) > 5 ? ', …' : '') . '.' : '';
     if (!$redes) {
         throw new RuntimeException("Não foi possível ler redes IPv4 do SPF de {$p['spf_domain']}.");
     }
@@ -243,6 +252,10 @@ function fornecedor_atualizar(array $p, bool $aceitarReducao = false): int
             throw new RuntimeException('A leitura do SPF reduziria os endereços protegidos para ' . (int)round($depois * 100 / $antes)
                 . ' % dos anteriores: atualização suspensa (as redes anteriores mantêm-se). Se a mudança for real, use «Atualizar agora».');
         }
+        if ($acrescentado && $antes > 0 && $depois > $antes * 4 && $depois - $antes > 65536) {
+            throw new RuntimeException('A leitura do SPF aumentaria os endereços protegidos de ' . fmt_num($antes) . ' para ' . fmt_num($depois)
+                . ': atualização suspensa (as redes anteriores mantêm-se). Se a mudança for real, use «Atualizar agora».');
+        }
     }
     $db->beginTransaction();
     try {
@@ -251,8 +264,8 @@ function fornecedor_atualizar(array $p, bool $aceitarReducao = false): int
         foreach ($redes as $r) {
             $ins->execute([$p['id'], $r['cidr'], $r['start'], $r['end']]);
         }
-        $db->prepare("UPDATE providers SET updated_at = ?, error = '', range_count = ? WHERE id = ?")
-           ->execute([now(), count($redes), $p['id']]);
+        $db->prepare('UPDATE providers SET updated_at = ?, error = ?, range_count = ? WHERE id = ?')
+           ->execute([now(), $avisoGrandes, count($redes), $p['id']]);
         $db->commit();
     } catch (Throwable $e) {
         $db->rollBack();

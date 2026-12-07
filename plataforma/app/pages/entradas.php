@@ -33,7 +33,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'expira'      => (string)($_POST['expira'] ?? 'nunca'),
             'expira_data' => (string)($_POST['expira_data'] ?? ''),
         ];
-        $confirm = !empty($_POST['confirmar']);
+        // «Confirmo» só vale para as linhas que tiveram aviso no envio anterior (as que o administrador viu)
+        $confirm = !empty($_POST['confirmar']) ? (array)($_SESSION['entradas_avisados'] ?? []) : false;
 
         $tokens = [];
         foreach (preg_split('/\R/', $form['linhas']) as $line) {
@@ -68,6 +69,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$errors) {
             $items = array_map(fn ($t) => ['token' => $t, 'motivo' => $form['motivo'], 'expira' => $expires], $tokens);
             $res = entries_add($db, $items, $confirm);
+            $_SESSION['entradas_avisados'] = $res['avisados'];
             $added    = $res['added'];
             $pending  = $res['pending'];
             $failed   = $res['failed'];
@@ -111,8 +113,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException($expErr);
             }
             $rows = csv_read((string)file_get_contents((string)$f['tmp_name']));
-            if (count($rows) > 5000) {
-                throw new RuntimeException('O ficheiro tem mais de 5000 linhas. Divida-o em partes.');
+            $temCabecalho = $rows && !preg_match('/^[0-9]/', (string)($rows[0][0] ?? ''));
+            if (count($rows) - ($temCabecalho ? 1 : 0) > 5000) {
+                throw new RuntimeException('O ficheiro tem mais de 5000 linhas de dados. Divida-o em partes.');
             }
             $items = [];
             foreach ($rows as $i => $row) {
@@ -140,7 +143,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$items && !$relatorio['errors']) {
                 throw new RuntimeException('O ficheiro não tem linhas com IPs.');
             }
-            $res = entries_add($db, $items, !empty($_POST['confirmar']));
+            $res = entries_add($db, $items, !empty($_POST['confirmar']) ? (array)($_SESSION['importacao_avisados'] ?? []) : false);
+            $_SESSION['importacao_avisados'] = $res['avisados'];
             $relatorio['added']    = count($res['added']);
             $relatorio['errors']   = array_merge($relatorio['errors'], $res['errors']);
             $relatorio['warnings'] = $res['warnings'];
@@ -233,7 +237,7 @@ $states = ['ativas' => 'Bloqueadas', 'expiradas' => 'Expiradas', 'removidas' => 
 if (!isset($states[$estado])) {
     $estado = 'ativas';
 }
-$pg  = max(1, (int)($_GET['pg'] ?? 1));
+$pg  = max(1, min(1000000, (int)($_GET['pg'] ?? 1)));
 $per = 50;
 
 $where  = [];
@@ -248,8 +252,8 @@ if ($q !== '') {
         $where[] = '(ip_start <= :ip AND ip_end >= :ip)';
         $params[':ip'] = ip2long($q);
     } else {
-        $where[] = '(cidr LIKE :like OR reason LIKE :like OR origin LIKE :like)';
-        $params[':like'] = '%' . $q . '%';
+        $where[] = "(cidr LIKE :like ESCAPE '\\' OR reason LIKE :like ESCAPE '\\' OR origin LIKE :like ESCAPE '\\')";
+        $params[':like'] = '%' . addcslashes($q, '%_\\') . '%';
     }
 }
 $sqlWhere = $where ? 'WHERE ' . implode(' AND ', $where) : '';
@@ -260,6 +264,7 @@ if (strpos($sqlWhere, ':now') === false) {
 $st = $db->prepare("SELECT COUNT(*) FROM entries {$sqlWhere}");
 $st->execute($params);
 $total = (int)$st->fetchColumn();
+$pg = min($pg, max(1, (int)ceil($total / $per))); // página fora do intervalo: vai para a última
 
 $st = $db->prepare("SELECT * FROM entries {$sqlWhere} ORDER BY created_at DESC, id DESC LIMIT {$per} OFFSET " . (($pg - 1) * $per));
 $st->execute($params);

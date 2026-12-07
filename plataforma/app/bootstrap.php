@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '2.10');
+define('APP_VERSION', '2.11');
 
 // config/config.php é criado a partir do exemplo na primeira utilização e nunca é
 // substituído por atualizações (os pacotes só trazem config.exemplo.php).
@@ -12,6 +12,9 @@ if (!is_file($cfgFile)) {
 }
 $CONFIG = require (is_file($cfgFile) ? $cfgFile : APP_ROOT . '/config/config.exemplo.php');
 date_default_timezone_set($CONFIG['timezone'] ?? 'Europe/Lisbon');
+// Ficheiros novos (base de dados, cópias, dados) sem leitura para outros utilizadores (v2.11).
+// A zona tem chmod 0644 explícito em zone_write(), porque o rbldnsd tem de a ler.
+umask(0027);
 mb_internal_encoding('UTF-8');
 
 require APP_ROOT . '/app/lib/db.php';
@@ -53,8 +56,8 @@ if (PHP_SAPI !== 'cli') {
             header('Content-Type: text/html; charset=utf-8');
         }
         echo '<!doctype html><html lang="pt-PT"><head><meta charset="utf-8"><title>Erro · DNSBL</title></head>'
-            . '<body style="font-family:system-ui,sans-serif;max-width:640px;margin:10vh auto;padding:0 24px;color:#172433">'
-            . '<h1 style="font-size:22px">A DNSBL não conseguiu arrancar</h1><p>' . htmlspecialchars($hint, ENT_QUOTES, 'UTF-8') . '</p></body></html>';
+            . '<body>'
+            . '<h1>A DNSBL não conseguiu arrancar</h1><p>' . htmlspecialchars($hint, ENT_QUOTES, 'UTF-8') . '</p></body></html>';
     });
 }
 
@@ -65,7 +68,9 @@ if (PHP_SAPI !== 'cli') {
         header('Location: https://' . ($_SERVER['HTTP_HOST'] ?? '') . ($_SERVER['REQUEST_URI'] ?? '/'), true, 301);
         exit;
     }
-    if (is_https()) {
+    // HSTS só com o HTTPS obrigatório (config.php): sem ele, remover o certificado deixava o site
+    // inacessível por HTTP durante um ano. Nas instalações do instalador é o nginx que o envia (agente SSL).
+    if (is_https() && !empty($CONFIG['force_https'])) {
         header('Strict-Transport-Security: max-age=31536000');
     }
 }
@@ -89,20 +94,34 @@ if (PHP_SAPI !== 'cli' && !defined('DNSBL_NO_SESSION')) {
     // Fim de sessão por inatividade
     if (!empty($_SESSION['uid'])) {
         $idle = max(5, (int)($CONFIG['session_idle_minutes'] ?? 120)) * 60;
+        $maxima = max(1, (int)($CONFIG['session_max_hours'] ?? 12)) * 3600;
         if (isset($_SESSION['last_activity']) && time() - (int)$_SESSION['last_activity'] > $idle) {
             $_SESSION = [];
             session_regenerate_id(true);
             $_SESSION['flash'][] = ['warn', 'A sessão terminou por inatividade. Inicie sessão novamente.'];
+        } elseif (isset($_SESSION['inicio']) && time() - (int)$_SESSION['inicio'] > $maxima) {
+            // Duração máxima (v2.11): uma sessão sempre usada também acaba
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['flash'][] = ['warn', 'A sessão atingiu a duração máxima. Inicie sessão novamente.'];
         } else {
             $_SESSION['last_activity'] = time();
         }
     }
 
     // Só código, estilos e imagens do próprio site; nada de scripts inline nem de terceiros (v2.7).
-    // Os estilos inline (atributos style="…") continuam permitidos.
-    header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        . "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+    // Desde a v2.11 também sem estilos inline (style-src 'self'): uma injeção de HTML não pode usar CSS.
+    // O logótipo configurado por URL (https) é acrescentado ao img-src.
+    $img = "'self' data:";
+    if (preg_match('#^https://[a-z0-9.-]+(:\d+)?#i', (string)($GLOBALS['CONFIG']['logo_url'] ?? ''), $mLogo)) {
+        $img .= ' ' . $mLogo[0];
+    }
+    header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; "
+        . "img-src {$img}; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; "
         . "form-action 'self'; frame-ancestors 'none'");
+    header('Cross-Origin-Opener-Policy: same-origin');
+    header('Cross-Origin-Resource-Policy: same-origin');
+    header('Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()');
     header('X-Frame-Options: DENY');
     header('X-Content-Type-Options: nosniff');
     header('Referrer-Policy: same-origin');

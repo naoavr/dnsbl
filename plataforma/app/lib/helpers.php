@@ -48,27 +48,45 @@ function csrf_field(): string
     return '<input type="hidden" name="csrf" value="' . h(csrf_token()) . '">';
 }
 
-function csrf_check(): void
+function csrf_check(bool $aceitarUrl = false): void
 {
-    $sent = (string)($_POST['csrf'] ?? $_GET['t'] ?? '');
+    // A ficha no endereço (?t=) só é aceite onde for pedido explicitamente (link «Terminar sessão»)
+    $sent = $_POST['csrf'] ?? ($aceitarUrl ? ($_GET['t'] ?? '') : '');
+    $sent = is_string($sent) ? $sent : '';
     if (empty($_SESSION['csrf']) || !hash_equals($_SESSION['csrf'], $sent)) {
         http_response_code(400);
         exit('Pedido inválido: a sessão expirou ou o formulário é antigo. Volte atrás e recarregue a página.');
     }
 }
 
-/** O IP pertence a algum dos IPs ou redes da lista? (só IPv4) */
+/** O IP pertence a algum dos IPs ou redes da lista? (IPv4 e IPv6, com ou sem /prefixo) */
 function ip_in_list(string $ip, array $list): bool
 {
-    $long = ip2long($ip);
-    if ($long === false) {
+    $bin = @inet_pton(trim($ip, '[] '));
+    if ($bin === false) {
         return false;
     }
     foreach ($list as $cidr) {
-        $r = ip_parse((string)$cidr);
-        if ($r && $long >= $r['start'] && $long <= $r['end']) {
-            return true;
+        $cidr = trim((string)$cidr);
+        [$rede, $pref] = array_pad(explode('/', $cidr, 2), 2, null);
+        $rb = @inet_pton(trim((string)$rede, '[] '));
+        if ($rb === false || strlen($rb) !== strlen($bin)) {
+            continue;
         }
+        $bits = strlen($rb) * 8;
+        $pref = $pref === null ? $bits : (ctype_digit((string)$pref) ? (int)$pref : -1);
+        if ($pref < 0 || $pref > $bits) {
+            continue;
+        }
+        $bytes = intdiv($pref, 8);
+        $resto = $pref % 8;
+        if (substr($bin, 0, $bytes) !== substr($rb, 0, $bytes)) {
+            continue;
+        }
+        if ($resto && ((ord($bin[$bytes]) ^ ord($rb[$bytes])) & (0xFF << (8 - $resto)) & 0xFF)) {
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -132,6 +150,12 @@ function login_ip_chave(string $ip): string
     return $ip;
 }
 
+/** Classe CSS da largura de uma barra (0..1), em passos de 5 % (sem estilos inline, por causa da CSP). */
+function barra_classe(float $fracao): string
+{
+    return 'w' . max(5, min(100, (int)(ceil(max(0.0, $fracao) * 20) * 5)));
+}
+
 /**
  * Estado da tarefa cron (bin/dnsbl-cron.php): parada se não correr há mais de 5 minutos.
  * Usa a hora escrita só pela linha de comandos (cron_cli_em): as tarefas que correm nos pedidos
@@ -191,6 +215,71 @@ function username(): string
 {
     $u = current_user();
     return $u ? $u['username'] : 'sistema';
+}
+
+/* ---------- Dispositivo conhecido (v2.11): o bloqueio por utilizador não se aplica a browsers onde ele já entrou ---------- */
+
+function dispositivo_chave(): string
+{
+    $k = setting('dispositivo_chave');
+    if ($k === '') {
+        $k = bin2hex(random_bytes(32));
+        setting_set('dispositivo_chave', $k);
+    }
+    return $k;
+}
+
+function dispositivo_cookie_nome(): string
+{
+    return (is_https() ? '__Host-' : '') . 'dnsbl_disp';
+}
+
+/** Grava (ou renova) o cookie de dispositivo conhecido do utilizador, válido 180 dias. */
+function dispositivo_conhecido_marcar(array $u): void
+{
+    $ate = time() + 180 * 86400;
+    $dados = mb_strtolower((string)$u['username']) . '|' . $ate;
+    $valor = base64_encode($dados) . '.' . hash_hmac('sha256', $dados, dispositivo_chave());
+    setcookie(dispositivo_cookie_nome(), $valor, ['expires' => $ate, 'path' => '/', 'secure' => is_https(), 'httponly' => true, 'samesite' => 'Strict']);
+}
+
+/** Este browser tem um cookie válido de dispositivo conhecido para o utilizador? */
+function dispositivo_conhecido(string $utilizador): bool
+{
+    $c = (string)($_COOKIE[dispositivo_cookie_nome()] ?? '');
+    if (!preg_match('/^([A-Za-z0-9+\/=]+)\.([0-9a-f]{64})$/', $c, $m)) {
+        return false;
+    }
+    $dados = (string)base64_decode($m[1], true);
+    if (!hash_equals(hash_hmac('sha256', $dados, dispositivo_chave()), $m[2])) {
+        return false;
+    }
+    [$nome, $ate] = array_pad(explode('|', $dados, 2), 2, '0');
+    return $nome === mb_strtolower($utilizador) && (int)$ate > time();
+}
+
+/* ---------- Reautenticação antes de ações sensíveis (v2.11) ---------- */
+
+const REAUTH_SEGUNDOS = 600;
+
+/** A palavra-passe foi confirmada há menos de 10 minutos nesta sessão? */
+function reauth_ok(): bool
+{
+    return time() - (int)($_SESSION['reauth_t'] ?? 0) <= REAUTH_SEGUNDOS;
+}
+
+/**
+ * Exige a palavra-passe (e o código, com dois passos) antes de uma ação sensível.
+ * Sem confirmação recente, guarda a página de volta e encaminha para «Confirmar identidade».
+ */
+function reauth_exigir(string $volta, string $acao = ''): void
+{
+    if (reauth_ok()) {
+        return;
+    }
+    $_SESSION['reauth_volta'] = $volta;
+    flash('warn', 'Por segurança, confirme a sua palavra-passe' . ($acao !== '' ? " para {$acao}" : '') . ' e repita a operação.');
+    redirect(url('reautenticar'));
 }
 
 function require_login(): void

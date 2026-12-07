@@ -19,6 +19,7 @@ $validarSenha = function (string $p1, string $p2): ?string {
 };
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    reauth_exigir('utilizadores', 'gerir utilizadores');
     $acao = (string)($_POST['acao'] ?? '');
     $id   = (int)($_POST['id'] ?? 0);
 
@@ -30,10 +31,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($e = $validarSenha((string)($_POST['palavra_passe'] ?? ''), (string)($_POST['confirmar'] ?? ''))) {
             $errs[] = $e;
         }
-        $st = $db->prepare('SELECT COUNT(*) FROM users WHERE username = ?');
+        // Sem distinguir maiúsculas: «Admin» ao lado de «admin» confundia o histórico e os limites
+        $st = $db->prepare('SELECT username FROM users WHERE lower(username) = lower(?)');
         $st->execute([$form['utilizador']]);
-        if ((int)$st->fetchColumn() > 0) {
-            $errs[] = "Já existe o utilizador «{$form['utilizador']}».";
+        if (($existe = $st->fetchColumn()) !== false) {
+            $errs[] = "Já existe o utilizador «{$existe}».";
         }
         if (!$errs) {
             $db->prepare('INSERT INTO users (username, password_hash, created_at, active) VALUES (?, ?, ?, 1)')

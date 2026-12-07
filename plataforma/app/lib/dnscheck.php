@@ -17,18 +17,20 @@ const DNS_FALHAS_ALERTA   = 3;    // verificações seguidas com falha até cont
 
 const DNS_TYPE_A   = 1;
 const DNS_TYPE_TXT = 16;
+const DNS_TYPE_NS  = 2;
+const DNS_RESOLVERS_PUBLICOS = ['1.1.1.1', '8.8.8.8', '9.9.9.9']; // só para a verificação informativa da delegação
 
 /** Tempo (segundos) durante o qual uma versão antiga é considerada "a propagar". */
 const DNS_PROPAGATION_GRACE = 300;
 
-function dns_build_query(string $name, int $type, int $id): string
+function dns_build_query(string $name, int $type, int $id, bool $recursao = false): string
 {
     $q = '';
     foreach (explode('.', rtrim($name, '.')) as $label) {
         $q .= chr(strlen($label)) . $label;
     }
     // Sem recursão: queremos a resposta do próprio servidor autoritativo
-    return pack('nnnnnn', $id, 0x0000, 1, 0, 0, 0) . $q . "\0" . pack('nn', $type, 1);
+    return pack('nnnnnn', $id, $recursao ? 0x0100 : 0x0000, 1, 0, 0, 0) . $q . "\0" . pack('nn', $type, 1);
 }
 
 function dns_read_name(string $msg, int &$offset): string
@@ -67,9 +69,9 @@ function dns_read_name(string $msg, int &$offset): string
  * Faz uma consulta DNS por UDP a um servidor concreto.
  * Devolve ['ok' => bool, 'error' => string, 'rcode' => int, 'aa' => bool, 'a' => [], 'txt' => []].
  */
-function dns_query(string $server, string $name, int $type, float $timeout = 2.0, int $port = 53): array
+function dns_query(string $server, string $name, int $type, float $timeout = 2.0, int $port = 53, bool $recursao = false): array
 {
-    $out = ['ok' => false, 'error' => '', 'rcode' => -1, 'aa' => false, 'a' => [], 'txt' => []];
+    $out = ['ok' => false, 'error' => '', 'rcode' => -1, 'aa' => false, 'a' => [], 'txt' => [], 'ns' => []];
     $id  = random_int(1, 65535);
 
     $sock = @stream_socket_client('udp://' . $server . ':' . $port, $errno, $errstr, $timeout);
@@ -78,7 +80,7 @@ function dns_query(string $server, string $name, int $type, float $timeout = 2.0
         return $out;
     }
     stream_set_timeout($sock, (int)$timeout, (int)(($timeout - floor($timeout)) * 1000000));
-    @fwrite($sock, dns_build_query($name, $type, $id));
+    @fwrite($sock, dns_build_query($name, $type, $id, $recursao));
     $resp = @fread($sock, 4096);
     $meta = stream_get_meta_data($sock);
     fclose($sock);
@@ -99,10 +101,18 @@ function dns_query(string $server, string $name, int $type, float $timeout = 2.0
         $out['rcode'] = $h['flags'] & 0x0F;
         $out['aa']    = (bool)($h['flags'] & 0x0400);
 
+        if (!($h['flags'] & 0x8000)) {
+            throw new RuntimeException('o pacote recebido não é uma resposta DNS');
+        }
         $off = 12;
         for ($i = 0; $i < $h['qd']; $i++) {
-            dns_read_name($resp, $off);
+            $qn = dns_read_name($resp, $off);
+            $qt = $off + 4 <= strlen($resp) ? unpack('ntype', substr($resp, $off, 2))['type'] : -1;
             $off += 4;
+            // A pergunta devolvida tem de ser a que foi feita (um intercetor ou uma resposta trocada não conta)
+            if ($i === 0 && (strtolower(rtrim($qn, '.')) !== strtolower(rtrim($name, '.')) || $qt !== $type)) {
+                throw new RuntimeException('a resposta DNS não corresponde à pergunta feita');
+            }
         }
         for ($i = 0; $i < $h['an']; $i++) {
             dns_read_name($resp, $off);
@@ -115,6 +125,9 @@ function dns_query(string $server, string $name, int $type, float $timeout = 2.0
             $off += $rr['len'];
             if ($rr['type'] === DNS_TYPE_A && strlen($rd) === 4) {
                 $out['a'][] = inet_ntop($rd);
+            } elseif ($rr['type'] === DNS_TYPE_NS) {
+                $po = $off - $rr['len'];
+                $out['ns'][] = strtolower(rtrim(dns_read_name($resp, $po), '.'));
             } elseif ($rr['type'] === DNS_TYPE_TXT) {
                 $txt = '';
                 $p = 0;
@@ -150,9 +163,13 @@ function dns_query_tentativas(string $server, string $name, int $type): array
 function dns_health_check(?array $prev = null): array
 {
     $ipAntes = [];
+    $atrasadoAntes = [];
     foreach ($prev['servers'] ?? [] as $s) {
         if (!empty($s['ip'])) {
             $ipAntes[$s['host']] = $s['ip'];
+        }
+        if (!empty($s['atrasado_desde'])) {
+            $atrasadoAntes[$s['host']] = (int)$s['atrasado_desde'];
         }
     }
     settings_all(true);
@@ -199,10 +216,15 @@ function dns_health_check(?array $prev = null): array
                     $srv['detail'] = 'Serve a zona, mas sem registo de versão (zona gerada antes da v1.2 ou sincronização parada).';
                 } elseif ($version >= $built) {
                     $srv['status'] = 'ok';
-                    $srv['detail'] = 'Atualizado.';
-                } elseif ($recent) {
+                    $srv['detail'] = $version > $built
+                        ? "Atualizado (tem a versão {$version}, superior à da base de dados, {$built}: base de dados reposta de uma cópia? A zona vai ser gerada de novo)."
+                        : 'Atualizado.';
+                } elseif ($recent && (time() - (int)($atrasadoAntes[$host] ?? time())) < DNS_PROPAGATION_GRACE * 2) {
+                    // «A propagar» só durante 10 minutos seguidos: com a zona a ser gerada sem parar,
+                    // um servidor parado deixava de passar a «Desatualizado»
                     $srv['status'] = 'propagar';
                     $srv['detail'] = 'Ainda com a versão ' . $version . '; a atualização foi gerada há menos de 5 minutos.';
+                    $srv['atrasado_desde'] = (int)($atrasadoAntes[$host] ?? time());
                 } else {
                     $srv['status'] = 'desatualizado';
                     $srv['detail'] = 'Continua com a versão ' . $version . ' (atual: ' . $built . '). Verifique a sincronização.';
@@ -251,8 +273,41 @@ function dns_health_run(): array
             log_history('dns_recuperado', $s['host'], $s['detail'], 'sistema');
         }
     }
+    // Delegação na zona-mãe (informativa, de hora a hora): os NS que os resolvers usam devem ser os das Definições
+    $res['delegacao'] = $prev['delegacao'] ?? null;
+    if (empty($res['delegacao']['em']) || (int)$res['delegacao']['em'] < time() - 3600) {
+        $res['delegacao'] = dns_delegacao_verificar();
+    }
     setting_set('dns_health', json_encode($res, JSON_UNESCAPED_UNICODE));
     return $res;
+}
+
+/** Compara os NS da zona vistos por um resolver público com os de Definições. Nunca gera alertas. */
+function dns_delegacao_verificar(): array
+{
+    $zona = setting('zone');
+    $def  = array_values(array_filter(array_map(fn ($x) => strtolower(trim($x)), preg_split('/\R/', setting('ns_hosts')))));
+    $out  = ['em' => time(), 'ns' => [], 'aviso' => ''];
+    foreach (DNS_RESOLVERS_PUBLICOS as $r) {
+        $q = dns_query($r, $zona, DNS_TYPE_NS, 2.0, 53, true);
+        if ($q['ok'] && $q['rcode'] === 0 && $q['ns']) {
+            $out['ns'] = array_values(array_unique($q['ns']));
+            sort($out['ns']);
+            $d = $def;
+            sort($d);
+            if ($out['ns'] !== $d) {
+                $out['aviso'] = 'A delegação vista de fora (' . $r . ') tem ' . implode(', ', $out['ns'])
+                    . ', e as Definições têm ' . (implode(', ', $def) ?: 'nenhum') . '. Os resolvers usam a delegação: confirme os NS na zona-mãe.';
+            }
+            return $out;
+        }
+        if ($q['ok'] && $q['rcode'] === 3) {
+            $out['aviso'] = "Vista de fora ({$r}), a zona {$zona} não existe (NXDOMAIN): falta a delegação na zona-mãe.";
+            return $out;
+        }
+    }
+    $out['aviso'] = ''; // sem acesso a resolvers públicos: nada a dizer
+    return $out;
 }
 
 /** Último resultado guardado (ou estrutura vazia). */

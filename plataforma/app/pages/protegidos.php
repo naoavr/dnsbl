@@ -1,5 +1,14 @@
 <?php
 defined('APP_ROOT') || exit;
+
+/** Entradas ativas que abrangem o intervalo (deixam de estar omitidas quando a proteção sai). */
+function protegido_entradas_dentro(PDO $db, array $p): array
+{
+    $st = $db->prepare('SELECT cidr FROM entries WHERE ' . sql_active() . ' AND ip_start <= :e AND ip_end >= :s ORDER BY ip_start LIMIT 50');
+    $st->execute([':now' => now(), ':s' => $p['ip_start'], ':e' => $p['ip_end']]);
+    return $st->fetchAll(PDO::FETCH_COLUMN);
+}
+
 $db     = db();
 $errors = [];
 $form   = ['cidr' => '', 'descricao' => ''];
@@ -18,6 +27,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = $err;
         } elseif ($r['prefix'] < 8) {
             $errors[] = 'O intervalo é demasiado grande (máximo /8).';
+        } elseif (!empty($r['adjusted'])) {
+            $errors[] = "«{$form['cidr']}» tem bits de máquina: a rede correspondente é {$r['cidr']} (" . fmt_num(ip_count($r)) . ' endereços). Escreva-a assim para confirmar, ou use /32 para um só IP.';
         }
         if ($form['descricao'] === '') {
             $errors[] = 'Indique uma descrição, por exemplo «Nó zeus» ou «Gmail».';
@@ -57,11 +68,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($acao === 'servidores') {
-        $pad = trim(preg_replace('/\s+/', ' ', (string)($_POST['den_servidores'] ?? '')));
-        if ($pad === '' || !preg_match('/^[A-Za-z0-9*.\- ]+$/', $pad)) {
-            flash('error', 'Indique um ou mais nomes, separados por espaços (ex.: *.3rhost.pt).');
+        $erro = null;
+        $pad = servidores_padroes_validar((string)($_POST['den_servidores'] ?? ''), $erro);
+        if ($pad === null) {
+            flash('error', $erro);
         } else {
-            setting_set('den_servidores', strtolower($pad));
+            setting_set('den_servidores', $pad);
             log_history('definicoes_alteradas', 'servidores próprios', $pad);
             flash('success', 'Servidores próprios guardados.');
         }
@@ -77,7 +89,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $db->prepare('DELETE FROM protected WHERE id = ?')->execute([$id]);
             log_history('protegido_removido', $p['cidr'], $p['description']);
             zone_write_flash();
-            flash('success', "{$p['cidr']} deixou de estar protegido.");
+            $voltam = protegido_entradas_dentro($db, $p);
+            flash('success', "{$p['cidr']} deixou de estar protegido."
+                . ($voltam ? ' ' . count($voltam) . (count($voltam) === 1 ? ' entrada volta a ser publicada: ' : ' entradas voltam a ser publicadas: ') . implode(', ', array_slice($voltam, 0, 10)) . (count($voltam) > 10 ? ', …' : '') . '.' : ''));
         }
         redirect(url('protegidos'));
     }
@@ -106,7 +120,7 @@ $rows = $db->query('SELECT * FROM protected ORDER BY ip_start')->fetchAll();
                         <td class="cell-wrap"><?= h($p['description']) ?><?php if (($p['origem'] ?? 'manual') === 'remocao'): ?> <span class="badge badge-neutral" title="Criada ao aprovar um pedido de remoção. É retirada se o IP voltar a ser bloqueado.">Pedido de remoção</span><?php endif; ?></td>
                         <td class="nowrap"><?= h(fmt_dt($p['created_at'])) ?><div class="muted small"><?= h($p['created_by']) ?></div></td>
                         <td class="right">
-                            <form method="post" action="<?= h(url('protegidos')) ?>" class="inline" data-confirm="Retirar a proteção de <?= h($p['cidr']) ?>? Entradas que o incluam passam a bloqueá-lo.">
+                            <form method="post" action="<?= h(url('protegidos')) ?>" class="inline" data-confirm="Retirar a proteção de <?= h($p['cidr']) ?>?<?php $nv = count(protegido_entradas_dentro($db, $p)); ?><?= $nv ? ' ' . ($nv >= 50 ? '50 ou mais' : $nv) . ($nv === 1 ? ' entrada ativa abrange-o e passa' : ' entradas ativas abrangem-no e passam') . ' a bloqueá-lo.' : ' Nenhuma entrada ativa o abrange.' ?>">
                                 <?= csrf_field() ?><input type="hidden" name="acao" value="remover"><input type="hidden" name="id" value="<?= (int)$p['id'] ?>">
                                 <button class="icon-btn icon-btn-danger" type="submit" title="Retirar proteção" aria-label="Retirar proteção de <?= h($p['cidr']) ?>"><?= icon('trash') ?></button>
                             </form>
@@ -145,7 +159,7 @@ $rows = $db->query('SELECT * FROM protected ORDER BY ip_start')->fetchAll();
             </div>
         </form>
 
-        <form class="card-body form-stack" method="post" action="<?= h(url('protegidos')) ?>" style="border-top:1px solid var(--line)">
+        <form class="card-body form-stack borda-topo" method="post" action="<?= h(url('protegidos')) ?>">
             <?= csrf_field() ?><input type="hidden" name="acao" value="servidores">
             <h3 class="form-section">Servidores próprios</h3>
             <label class="field">

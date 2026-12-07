@@ -135,12 +135,18 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
             if (!@stream_socket_enable_crypto($s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
                 throw new RuntimeException('Falhou a negociação TLS (certificado do servidor SMTP inválido?).');
             }
-            $cmd($ehlo, [250]);
+            $cap = $cmd($ehlo, [250]);
         }
         if ($user !== '') {
-            $cmd('AUTH LOGIN', [334]);
-            $cmd(base64_encode($user), [334], 'o utilizador');
-            $cmd(base64_encode($pass), [235], 'a autenticação');
+            // AUTH LOGIN, ou AUTH PLAIN quando o servidor só anuncia esse
+            $auth = preg_match('/^250[ -]AUTH[ =](.*)$/mi', $cap, $am) ? strtoupper($am[1]) : 'LOGIN';
+            if (strpos($auth, 'LOGIN') === false && strpos($auth, 'PLAIN') !== false) {
+                $cmd('AUTH PLAIN ' . base64_encode("\0" . $user . "\0" . $pass), [235], 'a autenticação');
+            } else {
+                $cmd('AUTH LOGIN', [334]);
+                $cmd(base64_encode($user), [334], 'o utilizador');
+                $cmd(base64_encode($pass), [235], 'a autenticação');
+            }
         }
         $cmd('MAIL FROM:<' . $de . '>', [250]);
         foreach ($para as $p) {
@@ -150,7 +156,7 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
         $dominio = substr(strrchr($de, '@'), 1);
         $msg = 'From: DNSBL <' . $de . ">\r\n"
              . 'To: ' . implode(', ', $para) . "\r\n"
-             . 'Subject: =?UTF-8?B?' . base64_encode($assunto) . "?=\r\n"
+             . 'Subject: ' . mb_encode_mimeheader($assunto, 'UTF-8', 'B', "\r\n") . "\r\n"
              . 'Date: ' . date('r') . "\r\n"
              . 'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $dominio . ">\r\n"
              . "MIME-Version: 1.0\r\n"
@@ -243,7 +249,9 @@ function alertas_verificar(): void
                     $dnsAgora[$srv['host']] = false; // tenta de novo na próxima verificação
                 }
             } elseif (!$mau && !empty($dnsAntes[$srv['host']])) {
-                alerta_enviar("Servidor DNS {$srv['host']} recuperado", "O servidor DNS {$srv['host']} voltou a responder normalmente.\n{$srv['detail']}");
+                if (!alerta_enviar("Servidor DNS {$srv['host']} recuperado", "O servidor DNS {$srv['host']} voltou a responder normalmente.\n{$srv['detail']}")) {
+                    $dnsAgora[$srv['host']] = true; // a recuperação é enviada na próxima verificação
+                }
             }
         }
         $estado['dns'] = $dnsAgora;
@@ -258,15 +266,17 @@ function alertas_verificar(): void
             $estado['cert'] = ['ate' => $chave, 'aviso' => 999]; // certificado novo: recomeça
         }
         $dias = (int)$cert['dias'];
-        foreach ([0, 1, 3, 7, 14] as $limite) {
+        foreach ([-1, 0, 1, 3, 7, 14] as $limite) {
             if ($dias <= $limite && (int)$estado['cert']['aviso'] > $limite) {
                 $txt = $dias < 0
                     ? "O certificado SSL de {$ssl['dominio']} expirou em " . fmt_dt($cert['valido_ate']) . '.'
-                    : "O certificado SSL de {$ssl['dominio']} expira dentro de {$dias} " . ($dias === 1 ? 'dia' : 'dias') . ' (' . fmt_dt($cert['valido_ate']) . ').';
+                    : ($dias === 0
+                        ? "O certificado SSL de {$ssl['dominio']} expira hoje (" . fmt_dt($cert['valido_ate']) . ').'
+                        : "O certificado SSL de {$ssl['dominio']} expira dentro de {$dias} " . ($dias === 1 ? 'dia' : 'dias') . ' (' . fmt_dt($cert['valido_ate']) . ').');
                 $txt .= ($ssl['modo'] ?? '') === 'letsencrypt'
                     ? "\n\nA renovação automática devia ter acontecido. Veja Sistema → Certificado SSL e use «Renovar agora»."
                     : "\n\nÉ um certificado próprio: instale o novo em Sistema → Certificado SSL.";
-                if (alerta_enviar($dias < 0 ? 'Certificado SSL expirado' : "Certificado SSL expira em {$dias} " . ($dias === 1 ? 'dia' : 'dias'), $txt)) {
+                if (alerta_enviar($dias < 0 ? 'Certificado SSL expirado' : ($dias === 0 ? 'Certificado SSL expira hoje' : "Certificado SSL expira em {$dias} " . ($dias === 1 ? 'dia' : 'dias')), $txt)) {
                     $estado['cert']['aviso'] = $limite;
                 }
                 break;
@@ -281,8 +291,9 @@ function alertas_verificar(): void
             $estado['zona'] = $erroZona;
         }
     } elseif ($erroZona === '' && !empty($estado['zona'])) {
-        alerta_enviar('Geração da zona resolvida', 'A zona voltou a ser gerada sem erros.');
-        $estado['zona'] = '';
+        if (alerta_enviar('Geração da zona resolvida', 'A zona voltou a ser gerada sem erros.')) {
+            $estado['zona'] = ''; // se o envio falhar, tenta de novo na próxima verificação
+        }
     }
 
     // Nova versão

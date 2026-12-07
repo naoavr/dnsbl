@@ -20,6 +20,7 @@ function db(): PDO
     ]);
     $pdo->exec('PRAGMA busy_timeout = 5000');
     $pdo->exec('PRAGMA journal_mode = WAL');
+    $pdo->exec('PRAGMA synchronous = NORMAL'); // seguro em WAL (só se pode perder a última transação numa falha de energia)
     $pdo->exec('PRAGMA foreign_keys = ON');
     db_migrate($pdo);
     return $pdo;
@@ -30,7 +31,7 @@ function db(): PDO
  * mudar (tabelas, colunas, índices ou definições novas): as migrações só correm quando a base de dados
  * está numa versão anterior, e correm uma só vez, dentro de uma transação exclusiva.
  */
-const DB_ESQUEMA = 1;
+const DB_ESQUEMA = 2; // 2: v2.11 (providers.ptr_suffix, índices de public_hits e login_attempts)
 
 function db_migrate(PDO $pdo): void
 {
@@ -61,7 +62,7 @@ function db_migrar_esquema(PDO $pdo): void
         );
         CREATE TABLE IF NOT EXISTS users (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            username      TEXT NOT NULL UNIQUE,
+            username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
             password_hash TEXT NOT NULL,
             created_at    TEXT NOT NULL,
             last_login_at TEXT
@@ -246,6 +247,37 @@ function db_migrar_esquema(PDO $pdo): void
         $pdo->exec('ALTER TABLE users ADD COLUMN totp_ultimo INTEGER NOT NULL DEFAULT 0');
     }
 
+    // v2.11: denúncias com o Message-ID e o domínio responsável; nome reverso dos pedidos de remoção
+    $colsR = array_column($pdo->query('PRAGMA table_info(reports)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('msgid', $colsR, true)) {
+        $pdo->exec("ALTER TABLE reports ADD COLUMN msgid TEXT NOT NULL DEFAULT ''");
+    }
+    if (!in_array('dominio', $colsR, true)) {
+        $pdo->exec("ALTER TABLE reports ADD COLUMN dominio TEXT NOT NULL DEFAULT ''");
+    }
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_reports_msgid ON reports (msgid, ip)');
+    $colsQ = array_column($pdo->query('PRAGMA table_info(removal_requests)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('ptr', $colsQ, true)) {
+        $pdo->exec("ALTER TABLE removal_requests ADD COLUMN ptr TEXT NOT NULL DEFAULT ''");
+    }
+
+    // v2.11: sufixos do nome reverso de cada fornecedor (proteção por PTR confirmado nos dois sentidos)
+    $colsF = array_column($pdo->query('PRAGMA table_info(providers)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('ptr_suffix', $colsF, true)) {
+        $pdo->exec("ALTER TABLE providers ADD COLUMN ptr_suffix TEXT NOT NULL DEFAULT ''");
+    }
+    $sufixos = $pdo->prepare("UPDATE providers SET ptr_suffix = ? WHERE spf_domain = ? AND builtin = 1 AND ptr_suffix = ''");
+    foreach ([
+        '_spf.google.com' => 'google.com 1e100.net', 'spf.protection.outlook.com' => 'outlook.com hotmail.com microsoft.com',
+        '_spf.mail.yahoo.com' => 'yahoo.com yahoo.net yahoodns.net', 'icloud.com' => 'apple.com icloud.com',
+        'amazonses.com' => 'amazonses.com', 'sendgrid.net' => 'sendgrid.net', 'servers.mcsv.net' => 'mcsv.net mcdlv.net rsgsv.net',
+        'spf.mandrillapp.com' => 'mandrillapp.com', 'mailgun.org' => 'mailgun.net mailgun.org', 'spf.sendinblue.com' => 'sendinblue.com brevo.com',
+        'zohomail.com' => 'zoho.com', 'zoho.eu' => 'zoho.eu', '_spf.protonmail.ch' => 'protonmail.ch', 'gmx.net' => 'gmx.net web.de',
+        'sapo.pt' => 'sapo.pt',
+    ] as $dom => $suf) {
+        $sufixos->execute([$suf, $dom]);
+    }
+
     // v2.10: origem dos intervalos protegidos: «manual» ou «remocao» (exceção criada ao aprovar um pedido de remoção)
     $colsP = array_column($pdo->query('PRAGMA table_info(protected)')->fetchAll(PDO::FETCH_ASSOC), 'name');
     if (!in_array('origem', $colsP, true)) {
@@ -258,6 +290,12 @@ function db_migrar_esquema(PDO $pdo): void
     if (!in_array('username', $colsL, true)) {
         $pdo->exec("ALTER TABLE login_attempts ADD COLUMN username TEXT NOT NULL DEFAULT ''");
     }
+
+    // v2.11: índices dos limites (login e página pública), que eram lidos por varrimento da tabela
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_public_hits ON public_hits (ip, kind, created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_public_hits_created ON public_hits (created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_login_ip ON login_attempts (ip, created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_login_user ON login_attempts (username, created_at)');
 
     $defaults = [
         'zone'                 => 'dnsbl.3rhost.pt',

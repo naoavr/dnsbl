@@ -1,5 +1,16 @@
---- a/rbldnsd_packet.c	2021-01-20 13:22:46.000000000 +0000
-+++ b/rbldnsd_packet.c	2026-10-04 18:22:50.953528254 +0000
+--- a/rbldnsd.h	2026-12-07 14:13:30.742820948 +0000
++++ b/rbldnsd.h	2026-12-07 14:13:49.846342002 +0000
+@@ -187,6 +187,8 @@
+ struct dsfile {	/* dsf */
+   time_t dsf_stamp;		/* last timestamp of this file */
+   off_t  dsf_size;		/* last size of this file */
++  ino_t  dsf_ino;		/* DNSBL 3rhost: inode (rename() changes it) */
++  long   dsf_nsec;		/* DNSBL 3rhost: nanoseconds of the timestamp */
+   struct dsfile *dsf_next;	/* next file in list */
+   const char *dsf_name;		/* name of this file */
+ };
+--- a/rbldnsd_packet.c	2026-12-07 14:13:30.742973717 +0000
++++ b/rbldnsd_packet.c	2026-12-07 14:13:56.569789188 +0000
 @@ -210,6 +210,29 @@
    return 1;
  }
@@ -35,10 +46,10 @@
    case DNS_T_MX:  qi.qi_tflag = NSQUERY_MX;  break;
    default:
 -    if (qry.q_type >= DNS_T_TSIG)
-+    /* DNSBL 3rhost: só os meta-tipos (TKEY 249 .. MAILA 254 e ZXFR) são recusados.
++    /* DNSBL 3rhost: só os meta-tipos (TKEY 249 .. MAILA 254) são recusados (256 é hoje o URI, RFC 7553).
 +       Tipos de dados recentes (ex.: CAA=257, usado pelo Let's Encrypt)
 +       recebem uma resposta normal sem registos (NOERROR/NODATA). */
-+    if ((qry.q_type >= 249 && qry.q_type <= DNS_T_MAILA) || qry.q_type == DNS_T_ZXFR)
++    if (qry.q_type >= 249 && qry.q_type <= DNS_T_MAILA)
        refuse(DNS_R_NOTIMPL);
      qi.qi_tflag = NSQUERY_OTHER;
    }
@@ -53,3 +64,70 @@
    if (!found) {			/* negative result */
      addrr_soa(pkt, zone, 1);	/* add SOA if any to AUTHORITY */
      h[p_f2] = DNS_R_NXDOMAIN;
+--- a/rbldnsd_zones.c	2026-12-07 14:13:30.743008886 +0000
++++ b/rbldnsd_zones.c	2026-12-07 14:13:49.847355321 +0000
+@@ -380,11 +380,29 @@
+   struct stat st0, st1;
+   struct dsctx dsc;
+ 
+-  freedataset(ds);
+-
+   memset(&dsc, 0, sizeof(dsc));
+   dsc.dsc_ds = ds;
+ 
++  /* DNSBL 3rhost: if data was already loaded and a file can not be opened now
++   * (removed, wrong permissions), keep serving the previous data instead of
++   * dropping the whole zone (which would make it answer SERVFAIL). */
++  if (ds->ds_stamp) {
++    for(dsf = ds->ds_dsf; dsf; dsf = dsf->dsf_next) {
++      struct stat stc;
++      fd = open(dsf->dsf_name, O_RDONLY);
++      if (fd < 0 || fstat(fd, &stc) < 0 || !S_ISREG(stc.st_mode)) {
++        dsc.dsc_fname = dsf->dsf_name;
++        dslog(LOG_ERR, &dsc, "unable to open file: %s; keeping previously loaded data",
++              fd < 0 ? strerror(errno) : "not a regular file");
++        if (fd >= 0) close(fd);
++        return 1;
++      }
++      close(fd);
++    }
++  }
++
++  freedataset(ds);
++
+   for(dsf = ds->ds_dsf; dsf; dsf = dsf->dsf_next) {
+     dsc.dsc_fname = dsf->dsf_name;
+     fd = open(dsf->dsf_name, O_RDONLY);
+@@ -425,7 +443,8 @@
+       goto fail;
+     }
+     if (st0.st_mtime != st1.st_mtime ||
+-        st0.st_size  != st1.st_size) {
++        st0.st_size  != st1.st_size ||
++        st0.st_mtim.tv_nsec != st1.st_mtim.tv_nsec) {
+       dslog(LOG_ERR, &dsc,
+             "file changed while we where reading it, data load aborted");
+       dslog(LOG_ERR, &dsc,
+@@ -435,6 +454,8 @@
+     }
+     dsf->dsf_stamp = st0.st_mtime;
+     dsf->dsf_size  = st0.st_size;
++    dsf->dsf_ino   = st0.st_ino;
++    dsf->dsf_nsec  = st0.st_mtim.tv_nsec;
+     if (dsf->dsf_stamp > stamp)
+       stamp = dsf->dsf_stamp;
+   }
+@@ -461,8 +482,12 @@
+       struct stat st;
+       if (stat(dsf->dsf_name, &st) < 0)
+         return ds;
++      /* DNSBL 3rhost: also the inode and the nanoseconds, so that two
++       * generations in the same second with the same size are not missed */
+       if (dsf->dsf_stamp != st.st_mtime ||
+-          dsf->dsf_size  != st.st_size)
++          dsf->dsf_size  != st.st_size ||
++          dsf->dsf_ino   != st.st_ino ||
++          dsf->dsf_nsec  != st.st_mtim.tv_nsec)
+         return ds;
+     }
+   return NULL;

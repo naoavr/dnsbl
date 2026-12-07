@@ -3,7 +3,7 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v1.8 — regras para acrescentar entradas (formulário e importação CSV)
+ * DNSBL v2.11 — regras para acrescentar entradas (formulário e importação CSV)
  */
 
 /**
@@ -51,13 +51,17 @@ function proteger_servidores_proprios(PDO $db, array $servidores, string $rede):
  * Acrescenta entradas com todas as verificações.
  * $items: lista de ['token' => IP ou rede, 'motivo' => texto, 'expira' => data ou null,
  *         'origem' => texto, 'forcar_fornecedor' => bool (bloqueia mesmo com nome reverso de fornecedor confirmado)]
- * Com $confirm, os avisos (redes grandes, fornecedores partilhados, protegidos incluídos)
- * não impedem o bloqueio.
- * Devolve ['added' => [], 'errors' => [], 'failed' => [], 'pending' => [], 'warnings' => []].
+ * Com $confirm = true, os avisos (redes grandes, fornecedores partilhados, protegidos incluídos)
+ * não impedem o bloqueio. Com $confirm = lista de CIDR, a confirmação só vale para essas linhas
+ * (as que tiveram aviso e o administrador viu); as restantes são verificadas normalmente.
+ * As linhas que ficaram por verificar por falta de tempo nunca são aceites sem verificação.
+ * Devolve ['added' => [], 'errors' => [], 'failed' => [], 'pending' => [], 'warnings' => [],
+ *          'avisados' => CIDR com aviso real, 'por_verificar' => CIDR sem tempo para verificar].
  */
-function entries_add(PDO $db, array $items, bool $confirm): array
+function entries_add(PDO $db, array $items, $confirm): array
 {
-    $out = ['added' => [], 'errors' => [], 'failed' => [], 'pending' => [], 'warnings' => []];
+    $out = ['added' => [], 'errors' => [], 'failed' => [], 'pending' => [], 'warnings' => [], 'avisados' => [], 'por_verificar' => []];
+    $confSet = is_array($confirm) ? array_flip(array_map('strval', $confirm)) : null;
     $min = (int)setting('min_prefix', '16');
 
     @set_time_limit(300);
@@ -78,7 +82,16 @@ function entries_add(PDO $db, array $items, bool $confirm): array
         if (!$r) { $out['errors'][] = $err; $out['failed'][] = $tok; continue; }
         if (isset($seen[$r['cidr']])) { continue; }
         $seen[$r['cidr']] = true;
+        $conf = $confSet !== null ? isset($confSet[$r['cidr']]) : (bool)$confirm;
+        $semTempo = microtime(true) - $ptrStart >= 30;
 
+        // IP com bits de máquina e prefixo (ex.: 45.11.12.200/24): quase sempre é engano
+        if (!empty($r['adjusted']) && !$conf) {
+            $out['warnings'][] = "«{$tok}» tem bits de máquina: vai ser bloqueada a rede {$r['cidr']} (" . fmt_num(ip_count($r)) . ' endereços). Se queria só um IP, use /32.';
+            $out['pending'][] = $r['cidr'];
+            $out['avisados'][] = $r['cidr'];
+            continue;
+        }
         if ($r['prefix'] < $min) {
             $out['errors'][] = "«{$r['cidr']}» é demasiado grande: o limite atual é /{$min} (Definições).";
             $out['failed'][] = $tok;
@@ -96,13 +109,21 @@ function entries_add(PDO $db, array $items, bool $confirm): array
                 continue;
             }
             // Exceção criada ao aprovar um pedido de remoção: voltar a bloquear retira-a, depois de confirmar
-            if (!$confirm) {
+            if (!$conf) {
+                $out['avisados'][] = $r['cidr'];
                 $out['warnings'][] = "«{$r['cidr']}» tem uma exceção por pedido de remoção ({$p['cidr']}: {$p['description']}). Ao confirmar, a exceção é retirada e volta a ser bloqueado.";
                 $out['pending'][] = $r['cidr'];
                 continue;
             }
         }
-        if ($r['prefix'] === 32 && microtime(true) - $ptrStart < 30 && ($proprio = ip_servidor_proprio($r['cidr']))) {
+        if ($semTempo) {
+            // Sem tempo para confirmar que não é (ou não inclui) um servidor próprio: nunca passa sem verificação
+            $out['warnings'][] = "«{$r['cidr']}»: não houve tempo para confirmar que não é um servidor próprio (limite de 30 s por envio). Volte a enviar as restantes linhas.";
+            $out['pending'][] = $r['cidr'];
+            $out['por_verificar'][] = $r['cidr'];
+            continue;
+        }
+        if ($r['prefix'] === 32 && ($proprio = ip_servidor_proprio($r['cidr']))) {
             $out['errors'][] = "«{$r['cidr']}» é um servidor próprio ({$proprio}) e nunca é bloqueado. Acrescente-o em Protegidos.";
             $out['failed'][] = $tok;
             continue;
@@ -119,8 +140,9 @@ function entries_add(PDO $db, array $items, bool $confirm): array
             continue;
         }
         // Rede que inclui servidores próprios (nós que consultam a lista): ao confirmar, ficam protegidos
-        $proprios = microtime(true) - $ptrStart < 30 ? servidores_proprios_dentro($db, $r) : [];
-        if (!$confirm && $proprios) {
+        $proprios = servidores_proprios_dentro($db, $r);
+        if (!$conf && $proprios) {
+            $out['avisados'][] = $r['cidr'];
             $lista = implode(', ', array_map(fn ($ip, $n) => "{$ip} ({$n})", array_keys($proprios), $proprios));
             $out['warnings'][] = "«{$r['cidr']}» inclui servidores próprios: {$lista}. Ao confirmar, ficam em Protegidos e de fora do bloqueio.";
             $out['pending'][] = $r['cidr'];
@@ -142,33 +164,45 @@ function entries_add(PDO $db, array $items, bool $confirm): array
                 continue;
             }
         }
-        if (!$confirm) {
+        if ($r['prefix'] === 32 && !$ptrVisto && $confSet !== null) {
+            // Com confirmação por linhas, uma linha que não chegou a ser verificada fica para o envio seguinte
+            $out['warnings'][] = "«{$r['cidr']}»: limite de 25 verificações de fornecedor por envio. Volte a enviar as restantes linhas.";
+            $out['pending'][] = $r['cidr'];
+            $out['por_verificar'][] = $r['cidr'];
+            continue;
+        }
+        if (!$conf) {
             if ($inside) {
                 $names = implode(', ', array_map(fn ($p) => $p['cidr'] . ($p['description'] !== '' ? " ({$p['description']})" : ''), $inside));
                 $out['warnings'][] = "«{$r['cidr']}» inclui intervalos protegidos que ficam de fora do bloqueio: {$names}.";
                 $out['pending'][] = $r['cidr'];
+                $out['avisados'][] = $r['cidr'];
                 continue;
             }
             if ($pvDentro) {
                 $nomes = array_values(array_unique(array_column($pvDentro, 'name')));
                 $out['warnings'][] = "«{$r['cidr']}» inclui " . count($pvDentro) . ' ' . (count($pvDentro) === 1 ? 'rede' : 'redes') . ' de ' . implode(', ', $nomes) . (count($pvDentro) === 1 ? ', que fica' : ', que ficam') . ' de fora do bloqueio.';
                 $out['pending'][] = $r['cidr'];
+                $out['avisados'][] = $r['cidr'];
                 continue;
             }
             if ($r['prefix'] < 24) {
                 $out['warnings'][] = "«{$r['cidr']}» é uma rede com " . fmt_num(ip_count($r)) . ' endereços.';
                 $out['pending'][] = $r['cidr'];
+                $out['avisados'][] = $r['cidr'];
                 continue;
             }
             if ($r['prefix'] === 32) {
                 if (!$ptrVisto) {
-                    $out['warnings'][] = "«{$r['cidr']}»: não houve tempo para verificar a que fornecedor pertence.";
+                    $out['warnings'][] = "«{$r['cidr']}»: limite de 25 verificações de fornecedor por envio. Volte a enviar as restantes linhas.";
                     $out['pending'][] = $r['cidr'];
+                    $out['por_verificar'][] = $r['cidr'];
                     continue;
                 }
                 if ($prov) {
                     $out['warnings'][] = "«{$r['cidr']}»: o nome reverso diz {$prov} ({$ptr}), mas não aponta de volta para este IP (pode ser falso). Bloqueá-lo afetaria todos os remetentes desse fornecedor, se for verdadeiro.";
                     $out['pending'][] = $r['cidr'];
+                    $out['avisados'][] = $r['cidr'];
                     continue;
                 }
             }
@@ -184,12 +218,30 @@ function entries_add(PDO $db, array $items, bool $confirm): array
                     . ' em Protegidos e de fora do bloqueio: ' . implode(', ', array_map(fn ($ip, $n) => "{$ip} ({$n})", array_keys($proprios), $proprios)) . '.');
             }
         }
-        if (find_protected_containing($db, $r) !== null) {
-            excecoes_remocao_retirar($db, $r, "voltou a ser bloqueado ({$r['cidr']})");
+        // Verificação e gravação atómicas (depois das consultas DNS, para não segurar o bloqueio durante a rede):
+        // dois pedidos em simultâneo não criam duas entradas iguais
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            if ($c = find_covering_active($db, $r, 0, $expires)) {
+                $db->exec('COMMIT');
+                $out['errors'][] = "«{$r['cidr']}» já está bloqueado pela entrada {$c['cidr']}.";
+                $out['failed'][] = $tok;
+                continue;
+            }
+            if (find_protected_containing($db, $r) !== null) {
+                excecoes_remocao_retirar($db, $r, "voltou a ser bloqueado ({$r['cidr']})");
+            }
+            $ins->execute([$r['cidr'], $r['start'], $r['end'], $motivo, now(), username(), $expires, (string)($it['origem'] ?? '')]);
+            log_history('entrada_adicionada', $r['cidr'], $motivo . ($expires ? ' (expira em ' . fmt_dt($expires) . ')' : ''));
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
         }
-        $ins->execute([$r['cidr'], $r['start'], $r['end'], $motivo, now(), username(), $expires, (string)($it['origem'] ?? '')]);
-        log_history('entrada_adicionada', $r['cidr'], $motivo . ($expires ? ' (expira em ' . fmt_dt($expires) . ')' : ''));
         $out['added'][] = $r['cidr'];
+    }
+    if ($out['added']) {
+        zone_mark_dirty(); // também depois da alteração: uma geração a meio não deixa a entrada de fora
     }
     return $out;
 }
@@ -209,7 +261,13 @@ function csv_read(string $text, int $maxLines = 5000): array
         if (trim($l) === '' || preg_match('/^\s*#/', $l)) {
             continue;
         }
-        $rows[] = array_map('trim', str_getcsv($l, $sep, '"', ''));
+        $cells = array_map('trim', str_getcsv($l, $sep, '"', ''));
+        if (!$rows && !preg_match('/^[0-9]/', (string)($cells[0] ?? ''))) {
+            $rows[] = $cells; // cabeçalho: não conta para o limite de linhas
+            $maxLines++;
+            continue;
+        }
+        $rows[] = $cells;
         if (count($rows) > $maxLines) {
             break;
         }
@@ -237,5 +295,5 @@ function csv_expiry(string $v)
 /** Célula segura para abrir em folhas de cálculo (evita fórmulas). */
 function csv_cell(string $v): string
 {
-    return ($v !== '' && strpbrk($v[0], '=+-@') !== false) ? "'" . $v : $v;
+    return ($v !== '' && strpbrk($v[0], "=+-@\t\r") !== false) ? "'" . $v : $v;
 }

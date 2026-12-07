@@ -1,7 +1,7 @@
 #!/usr/bin/env php
 <?php
 /*
- * DNSBL — agente SSL v1.3
+ * DNSBL — agente SSL v1.4
  * Instalado em /usr/local/lib/dnsbl/ssl-agente.php (root, 0700) pelo instalador do servidor.
  *
  * Executa, como root, as operações pedidas pelo backoffice:
@@ -22,7 +22,7 @@
  */
 declare(strict_types=1);
 
-const VERSAO_AGENTE = '1.3';
+const VERSAO_AGENTE = '1.4';
 const INSTALACAO    = '/etc/dnsbl-instalacao.conf';
 const CONF_SSL      = '/etc/dnsbl/ssl.json';
 const DIR_PROPRIO   = '/etc/dnsbl/ssl';
@@ -63,6 +63,12 @@ function ler_instalacao(): array
     }
     if (!preg_match('/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/', $v['DOMINIO'])) {
         throw new RuntimeException('Domínio inválido em ' . INSTALACAO . '.');
+    }
+    // DIR_SITE pode passar por uma ligação simbólica (ex.: /var/www → /srv/www): resolve-se aqui, uma vez,
+    // a partir do ficheiro do root (as verificações da pasta de troca comparam caminhos reais)
+    $real = realpath($v['DIR_SITE']);
+    if ($real !== false) {
+        $v['DIR_SITE'] = $real;
     }
     return $v;
 }
@@ -243,6 +249,9 @@ function apagar_troca(array $I, string $rel): void
 
 function caminhos_cert(array $I, array $c): ?array
 {
+    if (!empty($c['_cert'])) {
+        return $c['_cert']; // certificado a validar antes de ser instalado (op_carregar)
+    }
     if ($c['modo'] === 'letsencrypt') {
         $b = '/etc/letsencrypt/live/' . $I['DOMINIO'];
         return ['cert' => $b . '/fullchain.pem', 'chave' => $b . '/privkey.pem'];
@@ -313,6 +322,7 @@ function nginx_config(array $I, array $c): string
     $p    = caminhos_cert($I, $c);
     $temCert = $p && is_file($p['cert']) && is_file($p['chave']);
 
+    $hsts = ($temCert && $c['forcar_https']) ? "    add_header Strict-Transport-Security \"max-age=31536000\" always;\n" : '';
     $acme = "    # Validação do Let's Encrypt\n"
           . "    location ^~ /.well-known/acme-challenge/ {\n"
           . "        root " . DIR_ACME . ";\n"
@@ -326,6 +336,15 @@ function nginx_config(array $I, array $c): string
          . "    location ~ ^/(app|bin|config|data|rbldnsd)(/|\$) { return 404; }\n"
          . "    location ~ \\.(md|sqlite|sqlite-wal|sqlite-shm|zone|lock|sh|service|conf|tmp|key)\$ { return 404; }\n"
          . "    location ~ /\\.(?!well-known/) { return 404; }\n\n"
+         . "    # Ficheiros estáticos: os mesmos cabeçalhos de segurança que as páginas\n"
+         . "    location ^~ /assets/ {\n"
+         . "        add_header X-Content-Type-Options nosniff always;\n"
+         . "        add_header X-Frame-Options DENY always;\n"
+         . "        add_header Content-Security-Policy \"default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:\" always;\n"
+         . "        add_header Cross-Origin-Resource-Policy same-origin always;\n"
+         . "%HSTS_ASSETS%"
+         . "        try_files \$uri =404;\n"
+         . "    }\n\n"
          . "    location / {\n"
          . "        try_files \$uri \$uri/ /index.php?\$query_string;\n"
          . "    }\n\n"
@@ -343,7 +362,7 @@ function nginx_config(array $I, array $c): string
     if ($temCert && $c['forcar_https']) {
         $cfg .= "    location / {\n        return 301 https://\$host\$request_uri;\n    }\n}\n";
     } else {
-        $cfg .= $app . "}\n";
+        $cfg .= str_replace('%HSTS_ASSETS%', '', $app) . "}\n";
     }
     if ($temCert) {
         $cfg .= "\nserver {\n    listen 443 ssl http2;\n    server_name {$d};\n    server_tokens off;\n\n"
@@ -352,8 +371,9 @@ function nginx_config(array $I, array $c): string
               . "    ssl_protocols TLSv1.2 TLSv1.3;\n"
               . "    ssl_prefer_server_ciphers off;\n"
               . "    ssl_session_cache shared:DNSBL:10m;\n"
-              . "    ssl_session_timeout 1d;\n\n"
-              . $acme . "\n" . $app . "}\n";
+              . "    ssl_session_timeout 1d;\n"
+              . $hsts . "\n"
+              . $acme . "\n" . str_replace('%HSTS_ASSETS%', $hsts !== '' ? '    ' . $hsts : '', $app) . "}\n";
     }
     return $cfg;
 }
@@ -383,8 +403,19 @@ function aplicar_nginx(array $I, array $c): void
     if (correr('nginx -t', $out) !== 0) {
         if ($anterior !== null) {
             file_put_contents($f, $anterior);
+        } else {
+            // Não havia configuração: apaga a inválida e a ligação criada, para o nginx continuar a arrancar
+            @unlink($f);
+            if (isset($l) && is_link($l)) {
+                @unlink($l);
+            }
         }
-        throw new RuntimeException("A nova configuração do nginx é inválida; foi reposta a anterior.\n" . $out);
+        // O erro pode estar noutro site do nginx (o «nginx -t» valida tudo)
+        $outro = '';
+        if (preg_match('#in (/[^\s:]+):\d+#', $out, $mf) && realpath($mf[1]) !== realpath($f)) {
+            $outro = " O erro está em {$mf[1]}, não na configuração da DNSBL.";
+        }
+        throw new RuntimeException('A nova configuração do nginx é inválida; ' . ($anterior !== null ? 'foi reposta a anterior.' : 'não foi aplicada.') . $outro . "\n" . $out);
     }
     recarregar_nginx();
 }
@@ -453,7 +484,7 @@ function op_emitir(array $I, array $pedido, string &$log): string
          . ' -m ' . escapeshellarg($email)
          . ' --agree-tos --non-interactive --keep-until-expiring'
          . ' --deploy-hook ' . escapeshellarg(AGENTE . ' --renovado');
-    $rc = correr($cmd, $log);
+    $rc = correr('timeout 600 ' . $cmd, $log);
     if ($rc !== 0) {
         throw new RuntimeException("O Let's Encrypt não emitiu o certificado. Veja o registo abaixo (causas habituais: porta 80 fechada na firewall/NAT, ou limite de pedidos atingido).");
     }
@@ -475,7 +506,7 @@ function op_renovar(array $I, array $pedido, string &$log): string
     $cmd = 'certbot renew --cert-name ' . escapeshellarg($I['DOMINIO']) . ' --non-interactive'
          . ($forcar ? ' --force-renewal' : '')
          . ' --deploy-hook ' . escapeshellarg(AGENTE . ' --renovado');
-    $rc = correr($cmd, $log);
+    $rc = correr('timeout 600 ' . $cmd, $log);
     if ($rc !== 0) {
         throw new RuntimeException('A renovação falhou. Veja o registo abaixo.');
     }
@@ -515,6 +546,9 @@ function op_carregar(array $I, string &$log): string
     if ((int)$x['validTo_time_t'] < time()) {
         throw new RuntimeException('O certificado já expirou em ' . date('d/m/Y', (int)$x['validTo_time_t']) . '.');
     }
+    if ((int)$x['validFrom_time_t'] > time() + 300) {
+        throw new RuntimeException('O certificado só é válido a partir de ' . date('d/m/Y H:i', (int)$x['validFrom_time_t']) . '.');
+    }
     $nomes = nomes_cert($x);
     if (!cobre($nomes, $I['DOMINIO'])) {
         throw new RuntimeException("O certificado não cobre {$I['DOMINIO']} (cobre: " . implode(', ', $nomes) . ').');
@@ -524,25 +558,48 @@ function op_carregar(array $I, string &$log): string
         if (!preg_match_all('/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/s', $cadeia, $mm)) {
             throw new RuntimeException('O ficheiro da cadeia não contém certificados.');
         }
+        // Cada certificado da cadeia tem de ter emitido o anterior (ordem certa, intermediário do emissor certo)
+        $anterior = $x509;
         foreach ($mm[0] as $pem) {
-            if (!@openssl_x509_read($pem)) {
+            $c509 = @openssl_x509_read($pem);
+            if (!$c509) {
                 throw new RuntimeException('A cadeia contém um certificado inválido.');
             }
+            $pa = openssl_x509_parse($anterior);
+            $pc = openssl_x509_parse($c509);
+            $pub = openssl_pkey_get_public($c509);
+            if ($pa['issuer'] != $pc['subject'] || !$pub || openssl_x509_verify($anterior, $pub) !== 1) {
+                throw new RuntimeException('A cadeia não corresponde ao certificado: «' . ($pc['subject']['CN'] ?? '?') . '» não emitiu «'
+                    . ($pa['subject']['CN'] ?? '?') . '» (ordem errada, ou intermediário de outro emissor).');
+            }
             $fullchain .= $pem . "\n";
+            $anterior = $c509;
         }
     }
     openssl_pkey_export($pk, $chaveLimpa);
 
     @mkdir(DIR_PROPRIO, 0700, true);
     chmod(DIR_PROPRIO, 0700);
+    // Primeiro com outros nomes: só depois de o nginx aceitar a configuração se trocam os ficheiros
+    // e o modo. Se falhar, o certificado anterior e o ssl.json ficam como estavam.
+    $novos = ['fullchain.pem' => DIR_PROPRIO . '/fullchain.novo.pem', 'privkey.pem' => DIR_PROPRIO . '/privkey.novo.pem'];
     foreach (['fullchain.pem' => [$fullchain, 0644], 'privkey.pem' => [$chaveLimpa, 0600]] as $nome => [$conteudo, $modo]) {
         $tmp = DIR_PROPRIO . '/.' . $nome . '.tmp';
         file_put_contents($tmp, $conteudo);
         chmod($tmp, $modo);
-        rename($tmp, DIR_PROPRIO . '/' . $nome);
+        rename($tmp, $novos[$nome]);
     }
     $c = conf_ssl();
     $c['modo'] = 'proprio';
+    try {
+        aplicar_nginx($I, $c + ['_cert' => ['cert' => $novos['fullchain.pem'], 'chave' => $novos['privkey.pem']]]);
+    } catch (Throwable $e) {
+        @unlink($novos['fullchain.pem']);
+        @unlink($novos['privkey.pem']);
+        throw $e;
+    }
+    rename($novos['fullchain.pem'], DIR_PROPRIO . '/fullchain.pem');
+    rename($novos['privkey.pem'], DIR_PROPRIO . '/privkey.pem');
     guardar_conf_ssl($c);
     aplicar_nginx($I, $c);
     $log = 'Certificado de ' . ($x['issuer']['O'] ?? $x['issuer']['CN'] ?? '?') . ' para ' . implode(', ', $nomes)
@@ -580,16 +637,26 @@ $lock = fopen('/run/dnsbl-ssl.lock', 'c');
 if (!$lock) {
     exit(1);
 }
+const MARCA_RECARREGAR = '/run/dnsbl-ssl.recarregar';
 if ($arg === '--renovado') {
     // Chamado pelo certbot. Se o próprio agente está a correr (foi ele que chamou o
-    // certbot), não esperar pelo bloqueio: o agente aplica o nginx e publica o estado
-    // quando o certbot terminar. Esperar aqui bloqueava os dois para sempre.
+    // certbot), não esperar pelo bloqueio: esperar aqui bloqueava os dois para sempre.
+    // Deixa uma marca: o agente recarrega o nginx antes de libertar o bloqueio
+    // (a renovação automática pode coincidir com outra operação, ex.: --estado).
     if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        @touch(MARCA_RECARREGAR);
         exit(0);
     }
 } elseif (!flock($lock, LOCK_EX)) {
     exit(1);
 }
+register_shutdown_function(function () {
+    if (is_file(MARCA_RECARREGAR)) {
+        @unlink(MARCA_RECARREGAR);
+        recarregar_nginx();
+        registo('nginx recarregado depois de uma renovação feita durante outra operação');
+    }
+});
 
 try {
     $I = ler_instalacao();
@@ -639,6 +706,19 @@ try {
 if ($txt === null) {
     exit(0);
 }
+// Operação em curso (v2.11): o backoffice continua a mostrar «A executar…» enquanto o certbot trabalha
+$pedidoTmp = json_decode($txt, true);
+try {
+    escrever_troca($I, 'em_curso.json', json_encode(['acao' => is_array($pedidoTmp) ? (string)($pedidoTmp['acao'] ?? '') : '', 'desde' => date('Y-m-d H:i:s')]));
+} catch (Throwable $e) {
+    registo('aviso: não foi possível gravar em_curso.json: ' . $e->getMessage());
+}
+register_shutdown_function(function () use ($I) {
+    try {
+        apagar_troca($I, 'em_curso.json');
+    } catch (Throwable $e) {
+    }
+});
 apagar_troca($I, 'pedido.json');
 
 $pedido = json_decode($txt, true);

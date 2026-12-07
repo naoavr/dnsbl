@@ -1,6 +1,6 @@
 <?php
 /*
- * DNSBL v2.9 — exportação da zona para os servidores rbldnsd (modelo "pull").
+ * DNSBL v2.11 — exportação da zona para os servidores rbldnsd (modelo "pull").
  * O token (Definições) é enviado no cabeçalho X-DNSBL-Token.
  * Por compatibilidade com a v1.0 ainda é aceite em ?token=, mas fica nos registos do servidor web.
  */
@@ -11,6 +11,12 @@ require __DIR__ . '/app/bootstrap.php';
 
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
+
+if (upd_em_curso()) {
+    http_response_code(503);
+    header('Retry-After: 30');
+    exit("Em atualização.\n");
+}
 
 // Desligada por omissão (v2.7): com a zona escrita localmente pelo backoffice não é precisa.
 // Ativa-se em Definições → Exportação da zona.

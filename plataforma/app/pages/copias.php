@@ -13,6 +13,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'criar')
     redirect(url('copias'));
 }
 
+// Transferir a chave dos segredos (v2.11): sem ela, as cópias da base de dados não servem sozinhas noutro servidor
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'chave') {
+    reauth_exigir('copias', 'transferir a chave dos segredos');
+    $kf = APP_ROOT . '/config/segredos.key';
+    if (!is_file($kf) || is_link($kf)) {
+        flash('error', 'A chave dos segredos (config/segredos.key) não existe.');
+        redirect(url('copias'));
+    }
+    log_history('copia_transferida', 'segredos.key', 'Chave dos segredos transferida');
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="segredos.key"');
+    header('Content-Length: ' . filesize($kf));
+    header('Cache-Control: no-store');
+    readfile($kf);
+    exit;
+}
+
 $lista  = copias_lista();
 $codigo = upd_backups();
 $erro   = setting('copia_erro');
@@ -66,7 +83,12 @@ $erro   = setting('copia_erro');
                 <div><dt>Pasta</dt><dd class="mono small">data/copias/</dd></div>
             </dl>
             <p class="muted small">As cópias ficam no próprio servidor. Transfira regularmente uma cópia para fora dele, para o caso de o servidor se perder.</p>
-            <p class="muted small">Para repor uma cópia: pare o site, substitua <code>data/dnsbl.sqlite</code> pelo ficheiro transferido (e apague <code>dnsbl.sqlite-wal</code> e <code>dnsbl.sqlite-shm</code>, se existirem) e volte a abrir o site.</p>
+            <p class="muted small"><strong>Guarde também, uma vez e em lugar seguro, a chave dos segredos</strong> (<code>config/segredos.key</code>): sem ela, as palavras-passe SMTP e POP3, o token do GitHub e as chaves da verificação em dois passos de uma cópia não se conseguem ler.</p>
+            <p class="muted small">Para repor uma cópia: pare o site e a tarefa cron (<code>/etc/cron.d/dnsbl</code>), substitua <code>data/dnsbl.sqlite</code> pelo ficheiro transferido (e apague <code>dnsbl.sqlite-wal</code> e <code>dnsbl.sqlite-shm</code>, se existirem), copie a <code>segredos.key</code> de origem para <code>config/</code> se for outro servidor, e volte a ligar o site e a tarefa cron. A zona é gerada de novo automaticamente.</p>
+            <form method="post" action="<?= h(url('copias')) ?>" data-confirm="Transferir a chave dos segredos? Guarde-a num lugar seguro: quem a tiver, com uma cópia da base de dados, lê as palavras-passe guardadas.">
+                <?= csrf_field() ?><input type="hidden" name="acao" value="chave">
+                <button class="btn btn-soft btn-sm" type="submit"><?= icon('download') ?>Transferir a chave dos segredos</button>
+            </form>
         </div>
     </section>
 </div>

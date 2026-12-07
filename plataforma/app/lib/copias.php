@@ -27,6 +27,18 @@ function copia_bd(string $destino): void
         }
     }
     @chmod($destino, 0640);
+    // Verificação da cópia (v2.11): uma cópia incoerente não fica marcada como boa
+    try {
+        $v = new PDO('sqlite:' . $destino, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $r = (string)$v->query('PRAGMA quick_check')->fetchColumn();
+        $v = null;
+    } catch (Throwable $e) {
+        $r = $e->getMessage();
+    }
+    if ($r !== 'ok') {
+        @unlink($destino);
+        throw new RuntimeException('A cópia da base de dados não passou na verificação (' . mb_substr($r, 0, 120) . ').');
+    }
 }
 
 function copias_podar(string $padrao, int $manter): void

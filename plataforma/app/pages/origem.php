@@ -8,8 +8,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'atualiz
     redirect(url('origem'));
 }
 
-$fonte   = isset(ORIGEM_FONTES[$_GET['fonte'] ?? '']) ? (string)$_GET['fonte'] : 'bloqueios';
-$periodo = isset(ORIGEM_PERIODOS[$_GET['periodo'] ?? '']) ? (string)$_GET['periodo'] : '30d';
+$fonteIn   = $_GET['fonte'] ?? '';
+$periodoIn = $_GET['periodo'] ?? '';
+$fonte   = is_string($fonteIn) && isset(ORIGEM_FONTES[$fonteIn]) ? $fonteIn : 'bloqueios';
+$periodo = is_string($periodoIn) && isset(ORIGEM_PERIODOS[$periodoIn]) ? $periodoIn : '30d';
 $info    = origem_info();
 $erro    = setting('origem_erro');
 $e       = $info ? origem_estatisticas($fonte, $periodo) : null;
@@ -70,7 +72,7 @@ $top  = 12;
             <h2><?= h(ORIGEM_FONTES[$fonte]) ?> · <?= h(ORIGEM_PERIODOS[$periodo]) ?></h2>
             <div class="feature-number"><?= h(fmt_num($e['total'])) ?></div>
             <p><?= h($e['total'] === 1 ? $unidade[0] : $unidade[1]) ?> · <?= h(fmt_num($e['ips'])) ?> <?= $e['ips'] === 1 ? 'IP ou rede' : 'IPs ou redes' ?></p>
-            <p class="small" style="margin-top:8px"><?= h(fmt_num(count($e['paises']))) ?> <?= count($e['paises']) === 1 ? 'país' : 'países' ?> · <?= h(fmt_num(count($e['redes']))) ?> <?= count($e['redes']) === 1 ? 'rede' : 'redes' ?><?= $e['sem_origem'] ? ' · ' . h(fmt_num($e['sem_origem'])) . ' sem origem conhecida' : '' ?></p>
+            <p class="small mt-8"><?= h(fmt_num(count($e['paises']))) ?> <?= count($e['paises']) === 1 ? 'país' : 'países' ?> · <?= h(fmt_num(count($e['redes']))) ?> <?= count($e['redes']) === 1 ? 'rede' : 'redes' ?><?= $e['sem_origem'] ? ' · ' . h(fmt_num($e['sem_origem'])) . ' sem origem conhecida' : '' ?></p>
         </div>
     </section>
 </div>
@@ -86,7 +88,7 @@ $top  = 12;
                 <?php foreach (array_slice($e['paises'], 0, $top, true) as $cc => $n): ?>
                     <li>
                         <span class="bar-label" title="<?= h(pais_nome((string)$cc)) ?>"><span class="cc"><?= h($cc !== '' ? (string)$cc : '—') ?></span><?= h(pais_nome((string)$cc)) ?></span>
-                        <span class="bar-track"><span class="bar-fill" style="width: <?= max(2, round($n / $max * 100)) ?>%"></span></span>
+                        <span class="bar-track"><span class="bar-fill <?= barra_classe($n / $max) ?>"></span></span>
                         <span class="bar-value" title="<?= h(round($n / max(1, $e['total']) * 100, 1) . '%') ?>"><?= h(fmt_num($n)) ?></span>
                     </li>
                 <?php endforeach; ?>
@@ -104,7 +106,7 @@ $top  = 12;
                 <?php foreach (array_slice($e['redes'], 0, $top, true) as $asn => $r): ?>
                     <li>
                         <span class="bar-label" title="AS<?= (int)$asn ?> <?= h($r['operador']) ?> (<?= h(pais_nome($r['pais'])) ?>)"><span class="cc"><?= h($r['pais'] !== '' ? $r['pais'] : '—') ?></span><span class="mono small">AS<?= (int)$asn ?></span> <?= h($r['operador']) ?></span>
-                        <span class="bar-track"><span class="bar-fill" style="width: <?= max(2, round($r['n'] / $max * 100)) ?>%"></span></span>
+                        <span class="bar-track"><span class="bar-fill <?= barra_classe($r['n'] / $max) ?>"></span></span>
                         <span class="bar-value"><?= h(fmt_num($r['n'])) ?></span>
                     </li>
                 <?php endforeach; ?>

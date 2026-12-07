@@ -16,8 +16,8 @@ $form    = ['email' => '', 'nome' => '', 'mensagem' => ''];
 if ($ipIn !== '') {
     if (filter_var($ipIn, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
         $erro = "«{$ipIn}» não é um endereço IPv4 válido. / Not a valid IPv4 address.";
-    } elseif (($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_POST['acao'] ?? '') !== 'pedido') && !pub_limite('consulta', PUB_CONSULTAS_HORA)) {
-        // Conta todas as consultas (GET ou POST); o envio de um pedido tem o seu próprio limite
+    } elseif (!pub_limite('consulta', PUB_CONSULTAS_HORA)) {
+        // Conta todas as consultas, também os envios de pedidos (que mostram o estado do IP)
         $erro = 'Demasiadas consultas. Tente daqui a uma hora. / Too many lookups, please try again in an hour.';
     } else {
         $valido  = true;
@@ -33,7 +33,7 @@ if ($valido && $ativa && $entrada && $_SERVER['REQUEST_METHOD'] === 'POST' && ($
         'mensagem' => trim((string)($_POST['mensagem'] ?? '')),
     ];
     $robo = trim((string)($_POST['website'] ?? '')) !== '';
-    if (!pub_desafio_ok(trim((string)($_POST['pow'] ?? ''))) || $robo) {
+    if (!pub_desafio_ok((string)($_POST['pow_d'] ?? ''), trim((string)($_POST['pow'] ?? ''))) || $robo) {
         $errosPedido[] = 'A verificação automática do browser falhou ou expirou. Aguarde que termine e envie de novo. / The browser verification failed or expired; wait for it to finish and send again.';
     }
     if (!filter_var($form['email'], FILTER_VALIDATE_EMAIL) || preg_match('/[\r\n]/', $form['email'])) {
@@ -46,10 +46,22 @@ if ($valido && $ativa && $entrada && $_SERVER['REQUEST_METHOD'] === 'POST' && ($
         $errosPedido[] = 'O nome é demasiado longo. / Name too long.';
     }
     if (!$errosPedido) {
+        // Vários pedidos para o mesmo IP (de emails diferentes): um pedido falso não impede o verdadeiro responsável
+        $st = db()->prepare("SELECT COUNT(*) FROM removal_requests WHERE ip = ? AND status = 'pendente' AND lower(email) = lower(?)");
+        $st->execute([$ipIn, $form['email']]);
+        $doEmail = (int)$st->fetchColumn();
         $st = db()->prepare("SELECT COUNT(*) FROM removal_requests WHERE ip = ? AND status = 'pendente'");
         $st->execute([$ipIn]);
-        if ((int)$st->fetchColumn() > 0) {
-            $errosPedido[] = 'Já existe um pedido pendente para este IP. Será analisado em breve. / A request for this IP is already pending.';
+        $doIp = (int)$st->fetchColumn();
+        $st = db()->prepare('SELECT COUNT(*) FROM removal_requests WHERE created_at >= ?');
+        $st->execute([date('Y-m-d H:i:s', strtotime('-1 hour'))]);
+        $naHora = (int)$st->fetchColumn();
+        if ($doEmail > 0) {
+            $errosPedido[] = 'Já tem um pedido pendente para este IP. Será analisado em breve. / You already have a pending request for this IP.';
+        } elseif ($doIp >= PUB_PEDIDOS_IP_PENDENTES) {
+            $errosPedido[] = 'Já existem vários pedidos pendentes para este IP. Serão analisados em breve. / Several requests for this IP are already pending.';
+        } elseif ($naHora >= PUB_GLOBAL_HORA || pub_pedidos_pendentes() >= PUB_GLOBAL_PENDENTES) {
+            $errosPedido[] = 'O serviço de pedidos está ocupado. Tente mais tarde. / The request service is busy, please try again later.';
         } elseif (!pub_limite('pedido', PUB_PEDIDOS_HORA)) {
             $errosPedido[] = 'Demasiados pedidos. Tente daqui a uma hora. / Too many requests, please try again in an hour.';
         }
@@ -63,7 +75,7 @@ if ($valido && $ativa && $entrada && $_SERVER['REQUEST_METHOD'] === 'POST' && ($
     }
 }
 
-$desafio = ($valido && $entrada && $ativa && !$enviado) ? pub_desafio() : '';
+$desafio = ($valido && $entrada && $ativa && !$enviado) ? pub_desafio() : ['d' => '', 'b' => PUB_POW_BITS];
 $publicarMotivo = setting('publish_reason') === '1';
 ?><!doctype html>
 <html lang="pt-PT">
@@ -111,12 +123,12 @@ $publicarMotivo = setting('publish_reason') === '1';
             </div>
 
             <?php if ($enviado): ?>
-                <div class="alert alert-success">Pedido recebido. Vai ser analisado e, se indicou o email, receberá a resposta.<br>
+                <div class="alert alert-success">Pedido recebido. Vai ser analisado e receberá a resposta no email indicado.<br>
                     <span class="small">Request received. You will be notified by email.</span></div>
             <?php elseif (!$ativa): ?>
                 <p class="muted">Os pedidos de remoção estão temporariamente indisponíveis.</p>
             <?php else: ?>
-                <form method="post" action="index.php?p=verificar" class="form-stack" data-pow="<?= h($desafio) ?>" data-pow-bits="<?= PUB_POW_BITS ?>">
+                <form method="post" action="index.php?p=verificar" class="form-stack" data-pow="<?= h($desafio['d']) ?>" data-pow-bits="<?= (int)$desafio['b'] ?>">
                     <?= csrf_field() ?>
                     <input type="hidden" name="acao" value="pedido">
                     <input type="hidden" name="ip" value="<?= h($ipIn) ?>">
@@ -132,6 +144,7 @@ $publicarMotivo = setting('publish_reason') === '1';
                         <small>Indique o servidor de correio, o domínio e o que foi corrigido. / Tell us your mail server, domain and what was fixed.</small>
                     </label>
                     <input type="hidden" name="pow" value="">
+                    <input type="hidden" name="pow_d" value="<?= h($desafio['d']) ?>">
                     <div class="hp" aria-hidden="true"><label>Website<input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
                     <div class="pow-estado" hidden><span class="dot"></span><span class="pow-texto">A verificar o browser (alguns segundos)… / Verifying your browser (a few seconds)…</span></div>
                     <noscript><div class="alert alert-warn">É preciso JavaScript para enviar o pedido. / JavaScript is required to send the request.</div></noscript>
