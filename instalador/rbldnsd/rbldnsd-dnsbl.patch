@@ -1,0 +1,55 @@
+--- a/rbldnsd_packet.c	2021-01-20 13:22:46.000000000 +0000
++++ b/rbldnsd_packet.c	2026-10-04 18:22:50.953528254 +0000
+@@ -210,6 +210,29 @@
+   return 1;
+ }
+ 
++/* DNSBL 3rhost: o nome pedido é o início de um IPv4 invertido (1 a 3 etiquetas
++ * numéricas 0..255, ex.: «127» ou «0.127» antes da zona)? Estes nomes são
++ * «empty non-terminals»: existem nós abaixo deles. Responder NXDOMAIN faz com que
++ * os resolvers com minimização de consultas (RFC 9156, ex.: Cloudflare, Google)
++ * concluam que nada abaixo existe (RFC 8020) e nunca perguntem o IP completo. */
++static int dnsbl_ip4ent(const unsigned char *q, unsigned nlab) {
++  if (nlab < 1 || nlab > 3)
++    return 0;
++  while (nlab--) {
++    unsigned l = *q++, n = 0;
++    if (l < 1 || l > 3)
++      return 0;
++    while (l--) {
++      if (!digit(*q))
++        return 0;
++      n = n * 10 + d2n(*q++);
++    }
++    if (n > 255)
++      return 0;
++  }
++  return 1;
++}
++
+ static const ip6oct_t ip6mapped_pfx[12] =
+   "\0\0\0\0\0\0\0\0"
+   "\0\0\377\377";
+@@ -342,7 +365,10 @@
+   case DNS_T_SOA: qi.qi_tflag = NSQUERY_SOA; break;
+   case DNS_T_MX:  qi.qi_tflag = NSQUERY_MX;  break;
+   default:
+-    if (qry.q_type >= DNS_T_TSIG)
++    /* DNSBL 3rhost: só os meta-tipos (TKEY 249 .. MAILA 254 e ZXFR) são recusados.
++       Tipos de dados recentes (ex.: CAA=257, usado pelo Let's Encrypt)
++       recebem uma resposta normal sem registos (NOERROR/NODATA). */
++    if ((qry.q_type >= 249 && qry.q_type <= DNS_T_MAILA) || qry.q_type == DNS_T_ZXFR)
+       refuse(DNS_R_NOTIMPL);
+     qi.qi_tflag = NSQUERY_OTHER;
+   }
+@@ -420,6 +446,10 @@
+   /* now complete the reply: add AUTH etc sections */
+   /* addrr_ns(auth=1) should be called last as it fills in
+    * both AUTH and ADDITIONAL sections */
++  /* DNSBL 3rhost: prefixo de um IPv4 → NOERROR sem registos, em vez de NXDOMAIN */
++  if (!found && dnsbl_ip4ent(qi.qi_dn, qi.qi_dnlab))
++    found = NSQUERY_FOUND;
++
+   if (!found) {			/* negative result */
+     addrr_soa(pkt, zone, 1);	/* add SOA if any to AUTHORITY */
+     h[p_f2] = DNS_R_NXDOMAIN;

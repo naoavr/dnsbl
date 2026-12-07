@@ -1,0 +1,78 @@
+# Publica uma versão nova da DNSBL sempre que APP_VERSION muda no main.
+#
+# Quando plataforma/app/bootstrap.php é alterado no main (ou à mão em Actions → Publicar versão → Run workflow):
+#   1. verifica a sintaxe de todos os ficheiros PHP;
+#   2. constrói dist/dnsbl-vX.Y.zip (atualizações pelo backoffice) e install.sh (instalador do servidor);
+#   3. publica a release vX.Y com os dois ficheiros e as notas da secção «## vX.Y» de plataforma/ALTERACOES.md.
+# Se a release dessa versão já existir, não faz nada.
+name: Publicar versão
+
+on:
+  push:
+    branches: [main]
+    paths: ['plataforma/app/bootstrap.php']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler a versão
+        id: versao
+        run: |
+          V=$(grep -o "define('APP_VERSION', '[^']*')" plataforma/app/bootstrap.php | sed "s/.*, '\(.*\)')/\1/")
+          [ -n "$V" ] || { echo "APP_VERSION não encontrada em plataforma/app/bootstrap.php"; exit 1; }
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release v$V já existe: nada a fazer."
+            echo "existe=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "existe=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Preparar PHP
+        if: steps.versao.outputs.existe == '0'
+        run: sudo apt-get update -q && sudo apt-get install -y -q php-cli zip patch
+
+      - name: Verificar a sintaxe e construir
+        if: steps.versao.outputs.existe == '0'
+        run: bash ferramentas/construir.sh
+
+      - name: Notas da versão
+        if: steps.versao.outputs.existe == '0'
+        run: |
+          V="${{ steps.versao.outputs.v }}"
+          awk -v h="## v$V" '$0 == h {f=1; next} f && /^## v/ {exit} f' plataforma/ALTERACOES.md > notas.md
+          [ -s notas.md ] || echo "Sem notas em plataforma/ALTERACOES.md para a versão $V." > notas.md
+          {
+            echo
+            echo "---"
+            echo
+            echo "**Ficheiros**"
+            echo "- \`dnsbl-v$V.zip\`: pacote da plataforma para Sistema → Atualizações no backoffice."
+            echo "- \`install.sh\`: instalador do servidor ($(grep -m1 '^VERSAO=' install.sh | cut -d'"' -f2)), com a plataforma $V incluída."
+          } >> notas.md
+          cat notas.md
+
+      - name: Publicar a release
+        if: steps.versao.outputs.existe == '0'
+        run: |
+          V="${{ steps.versao.outputs.v }}"
+          gh release create "v$V" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "DNSBL v$V" \
+            --notes-file notas.md \
+            --latest \
+            "dist/dnsbl-v$V.zip" install.sh

@@ -1,0 +1,11 @@
+# DNSBL v2.9 — Apache: bloqueia ficheiros que não devem ser servidos.
+# As pastas app/, bin/, config/, data/ e rbldnsd/ têm o seu próprio .htaccess.
+<FilesMatch "(\.(md|sqlite|sqlite-wal|sqlite-shm|zone|lock|sh|service|conf|tmp)$|^\.)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>

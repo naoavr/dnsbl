@@ -1,0 +1,179 @@
+<?php
+defined('APP_ROOT') || exit;
+/** Página de início de sessão (fora do layout). */
+
+if (current_user()) {
+    redirect(url('painel'));
+}
+
+$db    = db();
+if ((int)$db->query('SELECT COUNT(*) FROM users')->fetchColumn() === 0) {
+    redirect(url('instalar'));
+}
+$error = '';
+$userIn = '';
+$ip    = client_ip();
+$ipKey = login_ip_chave($ip);
+$since = date('Y-m-d H:i:s', strtotime('-15 minutes'));
+// Limites: 5 falhas por IP (ou rede /64 IPv6) e 10 falhas por utilizador, em 15 minutos
+const LOGIN_MAX_IP         = 5;
+const LOGIN_MAX_UTILIZADOR = 10;
+
+$db->prepare('DELETE FROM login_attempts WHERE created_at < ?')->execute([date('Y-m-d H:i:s', strtotime('-1 day'))]);
+$st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE ip = ? AND created_at >= ?');
+$st->execute([$ipKey, $since]);
+$attempts = (int)$st->fetchColumn();
+$locked   = $attempts >= LOGIN_MAX_IP;
+
+/** Conclui o início de sessão (depois da palavra-passe e, se ativa, do código TOTP). */
+$iniciar = function (array $u) use ($db, $ip, $ipKey): void {
+    session_regenerate_id(true);
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    $_SESSION['uid'] = (int)$u['id'];
+    $_SESSION['sv']  = (int)($u['session_ver'] ?? 0);
+    $_SESSION['last_activity'] = time();
+    $db->prepare('DELETE FROM login_attempts WHERE ip = ? OR username = ?')->execute([$ipKey, mb_strtolower($u['username'])]);
+    $db->prepare('UPDATE users SET last_login_at = ? WHERE id = ?')->execute([now(), $u['id']]);
+    log_history('sessao_iniciada', $u['username'], 'IP ' . $ip . ((int)$u['totp_ativo'] === 1 ? ' · com código TOTP' : ''), $u['username']);
+    redirect(url('painel'));
+};
+
+// Segundo passo pendente (palavra-passe certa, falta o código): válido durante 5 minutos
+$pend = null;
+if (!empty($_SESSION['2fa_uid']) && time() - (int)($_SESSION['2fa_t'] ?? 0) <= 300) {
+    $st = $db->prepare('SELECT * FROM users WHERE id = ? AND active = 1');
+    $st->execute([(int)$_SESSION['2fa_uid']]);
+    $pend = $st->fetch() ?: null;
+}
+if ($pend === null) {
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+}
+if (isset($_GET['cancelar'])) {
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    redirect(url('login'));
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $pend !== null && isset($_POST['codigo'])) {
+    csrf_check();
+    if ($locked) {
+        $error = 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.';
+    } elseif (totp_validar_utilizador($db, $pend, (string)$_POST['codigo'])) {
+        $iniciar($pend);
+    } else {
+        $db->prepare('INSERT INTO login_attempts (ip, username, created_at) VALUES (?, ?, ?)')->execute([$ipKey, mb_strtolower($pend['username']), now()]);
+        log_history('sessao_falhada', $pend['username'], 'Código TOTP errado; IP ' . $ip, '—');
+        $error = ($attempts + 1 >= LOGIN_MAX_IP)
+            ? 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.'
+            : 'Código incorreto ou já usado. Escreva o código atual da aplicação.';
+        if ($attempts + 1 >= LOGIN_MAX_IP) {
+            unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+            $pend = null;
+        }
+    }
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_check();
+    unset($_SESSION['2fa_uid'], $_SESSION['2fa_t']);
+    $pend = null;
+    $userIn = trim((string)($_POST['utilizador'] ?? ''));
+    $pass   = (string)($_POST['palavra_passe'] ?? '');
+
+    $st = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ? AND username <> \'\' AND created_at >= ?');
+    $st->execute([mb_strtolower(mb_substr($userIn, 0, 64)), $since]);
+    if ((int)$st->fetchColumn() >= LOGIN_MAX_UTILIZADOR) {
+        $locked = true; // muitas falhas para este utilizador, vindas de vários IPs
+    }
+
+    if ($locked) {
+        $error = 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.';
+    } else {
+        $st = $db->prepare('SELECT * FROM users WHERE username = ?');
+        $st->execute([$userIn]);
+        $u = $st->fetch();
+        if ($u && (int)($u['active'] ?? 1) !== 1 && password_verify($pass, $u['password_hash'])) {
+            log_history('sessao_falhada', $userIn, 'Utilizador desativado; IP ' . $ip, '—');
+            $error = 'Este utilizador está desativado.';
+        } elseif ($u && password_verify($pass, $u['password_hash'])) {
+            if (password_needs_rehash($u['password_hash'], PASSWORD_DEFAULT)) {
+                $db->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+                   ->execute([password_hash($pass, PASSWORD_DEFAULT), $u['id']]);
+            }
+            if ((int)$u['totp_ativo'] === 1) {
+                if (totp_chave_utilizador($u) === '') {
+                    // Chave ilegível (ex.: base de dados reposta sem config/segredos.key): nunca entra sem o segundo passo
+                    log_history('sessao_falhada', $u['username'], 'Chave TOTP ilegível; IP ' . $ip, '—');
+                    $error = 'Não é possível validar o código deste utilizador (chave ilegível). Desative a verificação em dois passos no servidor: php bin/desativar-2fa.php ' . $u['username'];
+                } else {
+                    // Palavra-passe certa: falta o código da aplicação
+                    session_regenerate_id(true);
+                    $_SESSION['2fa_uid'] = (int)$u['id'];
+                    $_SESSION['2fa_t']   = time();
+                    redirect(url('login'));
+                }
+            } else {
+                $iniciar($u);
+            }
+        }
+        if ($error === '') { // (com a palavra-passe certa, os ramos acima já redirecionaram ou deram erro)
+            $db->prepare('INSERT INTO login_attempts (ip, username, created_at) VALUES (?, ?, ?)')->execute([$ipKey, mb_strtolower(mb_substr($userIn, 0, 64)), now()]);
+            log_history('sessao_falhada', $userIn, 'IP ' . $ip, '—');
+            $error = ($attempts + 1 >= LOGIN_MAX_IP)
+                ? 'Demasiadas tentativas falhadas. Aguarde 15 minutos e tente novamente.'
+                : 'Utilizador ou palavra-passe incorretos.';
+        }
+    }
+}
+
+$brand    = $GLOBALS['CONFIG']['brand'] ?? 'DNSBL';
+?><!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iniciar sessão · <?= h($brand) ?> DNSBL</title>
+<link rel="stylesheet" href="assets/app.css?v=<?= h(APP_VERSION) ?>">
+</head>
+<body class="login">
+<section class="login-side">
+    <div class="login-brand"><?= brand_mark() ?></div>
+    <div class="login-pitch">
+        <h1>Gerir a lista negra<span>de <?= h($brand) ?>.</span></h1>
+        <p>IPs bloqueados, intervalos protegidos e a zona DNS consultada pelos servidores de correio, a partir de um só painel.</p>
+    </div>
+    <div class="login-foot">© <?= date('Y') ?> <?= h($brand) ?> · DNSBL v<?= h(APP_VERSION) ?></div>
+</section>
+<section class="login-main">
+    <form class="login-form" method="post" action="<?= h(url('login')) ?>" novalidate>
+        <?= csrf_field() ?>
+        <h2><?= $pend !== null ? 'Verificação em dois passos' : 'Iniciar sessão' ?></h2>
+        <p class="muted"><?= $pend !== null ? 'Confirme a entrada com o código da sua aplicação de autenticação.' : 'Aceda ao backoffice da lista negra.' ?></p>
+
+        <?php foreach (flashes() as [$type, $msg]): ?>
+            <div class="alert alert-<?= h($type) ?>" role="status"><?= h($msg) ?></div>
+        <?php endforeach; ?>
+        <?php if ($error !== ''): ?>
+            <div class="alert alert-error" role="alert"><?= h($error) ?></div>
+        <?php endif; ?>
+
+        <?php if ($pend !== null): ?>
+        <label class="field">
+            <span>Código da aplicação de autenticação</span>
+            <input type="text" name="codigo" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" autocomplete="one-time-code" class="mono codigo-2fa" required autofocus>
+            <small>Utilizador <?= h($pend['username']) ?>. Escreva os 6 dígitos que a aplicação mostra agora.</small>
+        </label>
+        <button class="btn btn-primary btn-block btn-lg" type="submit">Confirmar</button>
+        <p class="login-alt"><a href="<?= h(url('login', ['cancelar' => 1])) ?>">Cancelar e voltar ao início</a></p>
+        <?php else: ?>
+        <label class="field">
+            <span>Utilizador</span>
+            <input type="text" name="utilizador" value="<?= h($userIn) ?>" autocomplete="username" required autofocus>
+        </label>
+        <label class="field">
+            <span>Palavra-passe</span>
+            <input type="password" name="palavra_passe" autocomplete="current-password" required>
+        </label>
+        <button class="btn btn-primary btn-block btn-lg" type="submit">Entrar</button>
+        <?php endif; ?>
+    </form>
+</section>
+</body>
+</html>

@@ -1,0 +1,492 @@
+<?php
+declare(strict_types=1);
+defined('APP_ROOT') || exit;
+
+/*
+ * DNSBL v2.0 — denúncias por email
+ *
+ * Os clientes reencaminham o spam COMO ANEXO para uma caixa própria
+ * (ex.: spam@3rhost.pt). A plataforma lê essa caixa por POP3 (de 5 em 5
+ * minutos, pela tarefa cron do servidor), abre a mensagem anexada e encontra,
+ * nos cabeçalhos «Received», o IP que a entregou aos nossos servidores.
+ * Cada denúncia fica pendente até ser decidida no backoffice.
+ */
+
+const DEN_INTERVALO   = 300;            // segundos entre leituras automáticas
+const DEN_MAX_MSGS    = 30;             // mensagens por leitura
+const DEN_MAX_TAMANHO = 5 * 1024 * 1024;
+const DEN_RESPOSTAS_DIA = 20;           // respostas automáticas no total, a cada 24 horas
+
+// ------------------------------------------------------------------ POP3
+
+function pop3_ler($s, bool $multi): string
+{
+    $l = fgets($s, 8192);
+    if ($l === false) {
+        throw new RuntimeException('O servidor POP3 não respondeu.');
+    }
+    if (strncmp($l, '+OK', 3) !== 0) {
+        throw new RuntimeException('POP3: ' . trim($l));
+    }
+    if (!$multi) {
+        return $l;
+    }
+    $dados = '';
+    while (($l = fgets($s, 8192)) !== false) {
+        if ($l === ".\r\n" || $l === ".\n") {
+            return $dados;
+        }
+        if (isset($l[0]) && $l[0] === '.') {
+            $l = substr($l, 1); // «dot-stuffing»
+        }
+        $dados .= $l;
+        if (strlen($dados) > DEN_MAX_TAMANHO + 65536) {
+            throw new RuntimeException('Mensagem demasiado grande.');
+        }
+    }
+    throw new RuntimeException('A ligação POP3 terminou a meio de uma mensagem.');
+}
+
+function pop3_cmd($s, string $cmd, bool $multi = false): string
+{
+    fwrite($s, $cmd . "\r\n");
+    return pop3_ler($s, $multi);
+}
+
+/** Liga e autentica. Devolve o recurso da ligação. */
+function pop3_ligar()
+{
+    $host = setting('den_host');
+    $port = (int)setting('den_port', '995');
+    $seg  = setting('den_seguranca', 'ssl');
+    if ($host === '' || setting('den_user') === '') {
+        throw new RuntimeException('Configure o servidor e o utilizador da caixa de denúncias.');
+    }
+    if ($seg !== 'ssl' && $seg !== 'tls' && !servidor_local($host)) {
+        throw new RuntimeException('Autenticação POP3 sem TLS recusada: a palavra-passe passaria em claro pela rede. Escolha SSL/TLS ou STARTTLS.');
+    }
+    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'SNI_enabled' => true, 'peer_name' => $host]]);
+    $s = @stream_socket_client(($seg === 'ssl' ? 'ssl://' : 'tcp://') . $host . ':' . $port, $errno, $errstr, 15, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$s) {
+        throw new RuntimeException("Sem ligação a {$host}:{$port} ({$errstr}).");
+    }
+    stream_set_timeout($s, 30);
+    pop3_ler($s, false);
+    if ($seg === 'tls') {
+        pop3_cmd($s, 'STLS');
+        if (!@stream_socket_enable_crypto($s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+            throw new RuntimeException('Falhou a negociação TLS com o servidor POP3.');
+        }
+    }
+    pop3_cmd($s, 'USER ' . setting('den_user'));
+    try {
+        pop3_cmd($s, 'PASS ' . setting('den_pass'));
+    } catch (RuntimeException $e) {
+        throw new RuntimeException('Autenticação POP3 recusada: verifique o utilizador e a palavra-passe.');
+    }
+    return $s;
+}
+
+// ------------------------------------------------------------------ MIME
+
+/** Separa cabeçalhos (desdobrados, nomes em minúsculas, pela ordem) e corpo. */
+function mime_partir(string $raw): array
+{
+    $raw = str_replace("\r\n", "\n", $raw);
+    $pos = strpos($raw, "\n\n");
+    $cab = $pos === false ? $raw : substr($raw, 0, $pos);
+    $corpo = $pos === false ? '' : substr($raw, $pos + 2);
+    $h = [];
+    $ultimo = null;
+    foreach (explode("\n", $cab) as $l) {
+        if ($l !== '' && ($l[0] === ' ' || $l[0] === "\t") && $ultimo !== null) {
+            $h[$ultimo[0]][$ultimo[1]] .= ' ' . trim($l);
+            continue;
+        }
+        if (preg_match('/^([A-Za-z0-9-]+):\s*(.*)$/', $l, $m)) {
+            $n = strtolower($m[1]);
+            $h[$n][] = $m[2];
+            $ultimo = [$n, count($h[$n]) - 1];
+        }
+    }
+    return [$h, $corpo];
+}
+
+function mime_cab(array $h, string $nome): string
+{
+    return (string)($h[$nome][0] ?? '');
+}
+
+function mime_param(string $valor, string $param): string
+{
+    if (preg_match('/' . preg_quote($param, '/') . '\*?=\s*"([^"]*)"/i', $valor, $m) || preg_match('/' . preg_quote($param, '/') . '\*?=\s*([^;\s]+)/i', $valor, $m)) {
+        return $m[1];
+    }
+    return '';
+}
+
+function mime_decodificar(string $corpo, string $cte): string
+{
+    $cte = strtolower(trim($cte));
+    if ($cte === 'base64') {
+        return (string)base64_decode(preg_replace('/\s+/', '', $corpo));
+    }
+    if ($cte === 'quoted-printable') {
+        return quoted_printable_decode($corpo);
+    }
+    return $corpo;
+}
+
+/** Texto de um cabeçalho codificado (=?UTF-8?B?...?=) para UTF-8. */
+function mime_texto(string $v): string
+{
+    if (function_exists('iconv_mime_decode')) {
+        $d = @iconv_mime_decode($v, ICONV_MIME_DECODE_CONTINUE_ON_ERROR, 'UTF-8');
+        if ($d !== false) {
+            return $d;
+        }
+    }
+    return $v;
+}
+
+/** Mensagens anexadas (message/rfc822, .eml, text/rfc822-headers), procuradas recursivamente. */
+function mime_mensagens_anexadas(string $raw, int $nivel = 0): array
+{
+    if ($nivel > 5) {
+        return [];
+    }
+    [$h, $corpo] = mime_partir($raw);
+    $ct = strtolower(mime_cab($h, 'content-type'));
+    $limite = mime_param(mime_cab($h, 'content-type'), 'boundary');
+    if (strpos($ct, 'multipart/') !== 0 || $limite === '') {
+        return [];
+    }
+    $out = [];
+    foreach (preg_split('/^--' . preg_quote($limite, '/') . '(?:--)?[ \t]*$/m', $corpo) as $parte) {
+        $parte = ltrim($parte, "\n");
+        if (trim($parte) === '') {
+            continue;
+        }
+        [$ph, $pc] = mime_partir($parte);
+        $pct  = strtolower(mime_cab($ph, 'content-type'));
+        $nome = strtolower(mime_param(mime_cab($ph, 'content-disposition'), 'filename') ?: mime_param(mime_cab($ph, 'content-type'), 'name'));
+        $dec  = mime_decodificar($pc, mime_cab($ph, 'content-transfer-encoding'));
+        if (strpos($pct, 'message/rfc822') === 0 || strpos($pct, 'text/rfc822-headers') === 0
+            || (substr($nome, -4) === '.eml' && stripos($dec, "\nreceived:") !== false)) {
+            $out[] = $dec;
+        } elseif (strpos($pct, 'multipart/') === 0) {
+            $out = array_merge($out, mime_mensagens_anexadas($parte, $nivel + 1));
+        }
+    }
+    return $out;
+}
+
+// ------------------------------------------------------------------ IP de origem
+
+/** O nome corresponde a algum dos padrões dos nossos servidores (ex.: *.3rhost.pt)? */
+function den_nosso_servidor(string $host): bool
+{
+    return nome_servidor_proprio($host);
+}
+
+/**
+ * IP que entregou a mensagem aos nossos servidores: o «from» do primeiro
+ * cabeçalho Received (de cima para baixo) acrescentado por um servidor nosso,
+ * ignorando saltos internos (IPs reservados ou protegidos).
+ */
+function den_ip_origem(array $h): ?array
+{
+    $db = db();
+    foreach ((array)($h['received'] ?? []) as $rec) {
+        if (!preg_match('/\bby\s+([A-Za-z0-9._-]+)/i', $rec, $by) || !den_nosso_servidor($by[1])) {
+            continue;
+        }
+        $de = preg_split('/\bby\b/i', $rec, 2)[0];
+        if (!preg_match('/[\[(](?:IPv6:[^\])]*\s*)?((?:\d{1,3}\.){3}\d{1,3})[\])]/', $de, $m)) {
+            continue;
+        }
+        $ip = $m[1];
+        $r = ip_parse($ip);
+        if (!$r || ip_reserved_match($r) || find_protected_containing($db, $r)) {
+            continue; // salto interno: continua no cabeçalho seguinte
+        }
+        return ['ip' => $ip, 'por' => strtolower($by[1]), 'linha' => mb_substr(trim($rec), 0, 300)];
+    }
+    return null;
+}
+
+/**
+ * A denúncia foi enviada com autenticação (ou localmente) através dos nossos servidores?
+ * O «From» de uma mensagem pode ser falsificado; os cabeçalhos Received acrescentados
+ * pelos nossos servidores (os de cima) não. Percorre-os de cima para baixo:
+ *   - «with esmtpa / esmtpsa / asmtp / local» num servidor nosso → enviada por um cliente autenticado;
+ *   - salto vindo de um IP nosso (reservado, protegido ou servidor próprio) → continua;
+ *   - salto vindo de outro IP → veio de fora, sem autenticação nos nossos servidores.
+ */
+function den_remetente_autenticado(array $h): bool
+{
+    $db = db();
+    $vistoNosso = false;
+    foreach ((array)($h['received'] ?? []) as $rec) {
+        $nosso = preg_match('/\bby\s+([A-Za-z0-9._-]+)/i', $rec, $by) && den_nosso_servidor($by[1]);
+        if (!$nosso) {
+            if ($vistoNosso) {
+                return false; // a cadeia dos nossos servidores terminou sem autenticação
+            }
+            continue; // cabeçalhos locais acima (ex.: entrega na caixa)
+        }
+        $vistoNosso = true;
+        if (preg_match('/\bwith\s+(?:e?smtps?a|utf8smtps?a|asmtp|local)\b/i', $rec)) {
+            return true;
+        }
+        $de = preg_split('/\bby\b/i', $rec, 2)[0];
+        if (!preg_match('/[\[(](?:IPv6:[^\])]*\s*)?((?:\d{1,3}\.){3}\d{1,3})[\])]/', $de, $m)) {
+            continue; // sem IP (ex.: entrega local por LMTP)
+        }
+        $r = ip_parse($m[1]);
+        if ($r && (ip_reserved_match($r) || find_protected_containing($db, $r) || ip_servidor_proprio($m[1]))) {
+            continue; // salto interno entre os nossos servidores
+        }
+        return false;
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------ resposta automática
+
+/**
+ * Responde ao cliente quando a denúncia não pôde ser processada, a explicar como
+ * reencaminhar como anexo. Para evitar respostas em cadeia ou a robôs:
+ *   - não responde a mensagens automáticas, listas, avisos de entrega ou ao próprio remetente da plataforma;
+ *   - no máximo uma resposta por remetente e DEN_RESPOSTAS_DIA no total, a cada 24 horas;
+ *   - o texto é sempre fixo (não inclui o assunto nem nada escrito por quem enviou),
+ *     para que a resposta não possa ser usada para enviar conteúdo a terceiros
+ *     (o remetente «From» pode ser falsificado).
+ * Devolve true se respondeu.
+ */
+function den_responder(string $reporter, string $assunto, array $h, string $tipo): bool
+{
+    if (setting('den_responder', '1') !== '1' || setting('smtp_host') === '' || !filter_var(setting('email_de'), FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+    if (!filter_var($reporter, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+    $auto = strtolower(mime_cab($h, 'auto-submitted'));
+    $prec = strtolower(mime_cab($h, 'precedence'));
+    $local = strtolower(strstr($reporter, '@', true));
+    if (($auto !== '' && $auto !== 'no') || in_array($prec, ['bulk', 'junk', 'list'], true)
+        || mime_cab($h, 'list-id') !== '' || mime_cab($h, 'x-autoreply') !== '' || mime_cab($h, 'x-autorespond') !== ''
+        || preg_match('/^(mailer-daemon|postmaster|no-?reply|do-?not-?reply|bounce[s]?)$/', $local)
+        || in_array($reporter, [strtolower(setting('email_de')), strtolower(setting('den_user'))], true)) {
+        return false;
+    }
+    $st = db()->prepare('SELECT COUNT(*) FROM reports WHERE reporter = ? AND replied = 1 AND received_at >= ?');
+    $st->execute([$reporter, date('Y-m-d H:i:s', strtotime('-1 day'))]);
+    if ((int)$st->fetchColumn() > 0) {
+        return false;
+    }
+    $st = db()->prepare('SELECT COUNT(*) FROM reports WHERE replied = 1 AND received_at >= ?');
+    $st->execute([date('Y-m-d H:i:s', strtotime('-1 day'))]);
+    if ((int)$st->fetchColumn() >= DEN_RESPOSTAS_DIA) {
+        return false; // limite global atingido
+    }
+
+    $caixa = setting('den_user');
+    if ($tipo === 'sem_anexo') {
+        $texto = "Olá,\n\n"
+            . "Recebemos uma denúncia enviada deste endereço, mas não a conseguimos processar: a mensagem foi reencaminhada da forma normal, "
+            . "e assim perdem-se os cabeçalhos técnicos que indicam de onde veio o spam.\n\n"
+            . "Por favor, volte a enviá-la para {$caixa} usando «Reencaminhar como anexo»:\n\n"
+            . "  - Outlook clássico: selecionar a mensagem → Base → Mais → Reencaminhar como Anexo (ou Ctrl+Alt+F)\n"
+            . "  - Novo Outlook / Outlook na web: abrir a mensagem → … → Reencaminhar → Reencaminhar como anexo\n"
+            . "  - Gmail: selecionar a mensagem na lista → ⋮ → Reencaminhar como anexo\n"
+            . "  - Roundcube (webmail): abrir a mensagem → Mais → Reencaminhar como anexo\n"
+            . "  - Thunderbird: Mensagem → Reencaminhar como → Anexo\n\n"
+            . "Obrigado pela ajuda a combater o spam.\n\n"
+            . "Se não enviou nenhuma denúncia, ignore esta mensagem.\n\n"
+            . "---\n"
+            . "We could not process your report because the message was forwarded inline. "
+            . "Please forward the spam to {$caixa} as an attachment (\"Forward as attachment\").";
+        $titulo = 'Denúncia não processada: reencaminhe como anexo';
+    } else {
+        $texto = "Olá,\n\n"
+            . "Recebemos uma denúncia enviada deste endereço, mas a mensagem anexada não foi recebida pelos nossos servidores de correio, "
+            . "por isso não conseguimos identificar de onde veio.\n\n"
+            . "Só é possível tratar spam que tenha chegado a uma caixa de correio alojada connosco. "
+            . "Se a mensagem chegou a uma dessas caixas, reencaminhe-a como anexo a partir dessa caixa.\n\n"
+            . "Obrigado.\n\n"
+            . "Se não enviou nenhuma denúncia, ignore esta mensagem.\n\n"
+            . "---\n"
+            . "The attached message was not received by our mail servers, so we cannot identify its source.";
+        $titulo = 'Denúncia não processada: mensagem não recebida pelos nossos servidores';
+    }
+    try {
+        smtp_enviar([$reporter], $titulo, $texto . "\n\n--\n" . ($GLOBALS['CONFIG']['brand'] ?? 'DNSBL') . ' · ' . setting('zone') . "\nMensagem automática.");
+        log_history('denuncia_respondida', $reporter, $titulo, 'sistema');
+        return true;
+    } catch (Throwable $e) {
+        log_history('alerta_falhou', 'Resposta a denúncia', $e->getMessage(), 'sistema');
+        return false;
+    }
+}
+
+// ------------------------------------------------------------------ processamento
+
+/** Analisa uma mensagem de denúncia e grava as denúncias encontradas. Devolve quantas. */
+function den_tratar_mensagem(string $raw): int
+{
+    $db = db();
+    [$h] = mime_partir($raw);
+    $de = mime_texto(mime_cab($h, 'from'));
+    $reporter = preg_match('/<([^>]+)>/', $de, $m) ? strtolower($m[1]) : strtolower(trim($de));
+    $ins = $db->prepare('INSERT INTO reports (received_at, reporter, ip, ptr, spam_from, spam_subject, spam_date, status, detail, replied) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)');
+    $marcar = $db->prepare('UPDATE reports SET replied = 1, detail = detail || ? WHERE id = ?');
+    $assuntoDen = mb_substr(mime_texto(mime_cab($h, 'subject')), 0, 200);
+
+    $permitidos = array_filter(preg_split('/[\s,;]+/', strtolower(setting('den_remetentes'))));
+    if ($permitidos) {
+        $dom = substr(strrchr($reporter, '@') ?: '', 1);
+        $ok = false;
+        foreach ($permitidos as $p) {
+            if ($reporter === $p || $dom === ltrim($p, '@') || fnmatch(ltrim($p, '@'), $dom)) {
+                $ok = true;
+            }
+        }
+        if (!$ok) {
+            $ins->execute([now(), $reporter, '', '', '', mb_substr(mime_texto(mime_cab($h, 'subject')), 0, 200), '', 'erro', 'Remetente não autorizado a denunciar.']);
+            return 0;
+        }
+        // O «From» pode ser falsificado: exige que a denúncia tenha sido enviada com autenticação pelos nossos servidores
+        if (!den_remetente_autenticado($h)) {
+            $ins->execute([now(), $reporter, '', '', '', mb_substr(mime_texto(mime_cab($h, 'subject')), 0, 200), '', 'erro',
+                'Remetente da lista de autorizados, mas a denúncia não foi enviada com autenticação pelos nossos servidores (o remetente pode ser falsificado).']);
+            return 0;
+        }
+    }
+
+    $anexadas = mime_mensagens_anexadas($raw);
+    if (!$anexadas) {
+        $ins->execute([now(), $reporter, '', '', '', $assuntoDen, '', 'erro',
+            'Sem mensagem anexada: o spam tem de ser reencaminhado como anexo (os cabeçalhos perdem-se no reencaminhamento normal).']);
+        $id = (int)$db->lastInsertId();
+        if (den_responder($reporter, $assuntoDen, $h, 'sem_anexo')) {
+            $marcar->execute([' Foi enviada ao cliente uma resposta com as instruções.', $id]);
+        }
+        return 0;
+    }
+
+    $n = 0;
+    foreach (array_slice($anexadas, 0, 10) as $sub) {
+        [$sh] = mime_partir($sub);
+        $assunto = mb_substr(mime_texto(mime_cab($sh, 'subject')), 0, 200);
+        $remet   = mb_substr(mime_texto(mime_cab($sh, 'from')), 0, 200);
+        $data    = mb_substr(mime_cab($sh, 'date'), 0, 60);
+        $orig    = den_ip_origem($sh);
+        if (!$orig) {
+            $ins->execute([now(), $reporter, '', '', $remet, $assunto, $data, 'erro',
+                'Não foi encontrado nenhum cabeçalho Received dos nossos servidores (' . setting('den_servidores') . ').']);
+            $id = (int)$db->lastInsertId();
+            if (den_responder($reporter, $assuntoDen, $h, 'outro_servidor')) {
+                $marcar->execute([' Foi enviada ao cliente uma resposta a explicar.', $id]);
+            }
+            continue;
+        }
+        $ip = $orig['ip'];
+        $r  = ip_parse($ip);
+        $ptr = PHP_SAPI === 'cli' ? (string)(ip_ptr($ip) ?? '') : '';
+        if ($proprio = ip_servidor_proprio($ip)) {
+            [$estado, $det] = ['proprio', "Servidor próprio ({$proprio}): nunca bloqueado. Recebido por {$orig['por']}."];
+        } elseif ($pv = fornecedor_que_contem($db, $r)) {
+            [$estado, $det] = ['fornecedor', "Enviado por {$pv['name']} (fornecedor protegido): não pode ser bloqueado por IP. Recebido por {$orig['por']}."];
+        } elseif ($c = find_covering_active($db, $r)) {
+            [$estado, $det] = ['ja_bloqueado', "Já bloqueado pela entrada {$c['cidr']}. Recebido por {$orig['por']}."];
+        } else {
+            [$estado, $det] = ['pendente', "Recebido por {$orig['por']}."];
+        }
+        $ins->execute([now(), $reporter, $ip, $ptr, $remet, $assunto, $data, $estado, $det]);
+        $n++;
+    }
+    return $n;
+}
+
+/** Lê a caixa de denúncias. Sem $forcar, respeita o intervalo de 5 minutos. */
+function den_processar(bool $forcar = false): array
+{
+    $res = ['lidas' => 0, 'denuncias' => 0, 'erro' => ''];
+    if (setting('den_ativa') !== '1') {
+        return $res;
+    }
+    if (!$forcar && setting('den_em') !== '' && strtotime(setting('den_em')) > time() - DEN_INTERVALO) {
+        return $res;
+    }
+    setting_set('den_em', now());
+    $vistos = json_decode(setting('den_uidls'), true) ?: [];
+    try {
+        $s = pop3_ligar();
+        try {
+            $uid = [];
+            foreach (explode("\n", trim(pop3_cmd($s, 'UIDL', true))) as $l) {
+                if (preg_match('/^(\d+)\s+(\S+)/', trim($l), $m)) {
+                    $uid[(int)$m[1]] = $m[2];
+                }
+            }
+            $tam = [];
+            foreach (explode("\n", trim(pop3_cmd($s, 'LIST', true))) as $l) {
+                if (preg_match('/^(\d+)\s+(\d+)/', trim($l), $m)) {
+                    $tam[(int)$m[1]] = (int)$m[2];
+                }
+            }
+            $novas = 0;
+            foreach ($tam as $num => $bytes) {
+                $u = $uid[$num] ?? '';
+                if ($u !== '' && in_array($u, $vistos, true)) {
+                    if (setting('den_apagar') === '1') {
+                        pop3_cmd($s, 'DELE ' . $num);
+                    }
+                    continue; // já lida: não conta para o limite por leitura
+                }
+                if (++$novas > DEN_MAX_MSGS) {
+                    break; // as restantes ficam para a próxima leitura
+                }
+                if ($bytes > DEN_MAX_TAMANHO) {
+                    db()->prepare("INSERT INTO reports (received_at, status, detail) VALUES (?, 'erro', ?)")
+                        ->execute([now(), 'Mensagem com ' . fmt_bytes($bytes) . ' ignorada (máximo ' . fmt_bytes(DEN_MAX_TAMANHO) . ').']);
+                } else {
+                    $res['denuncias'] += den_tratar_mensagem(pop3_cmd($s, 'RETR ' . $num, true));
+                }
+                $res['lidas']++;
+                if ($u !== '') {
+                    $vistos[] = $u;
+                }
+                if (setting('den_apagar') === '1') {
+                    pop3_cmd($s, 'DELE ' . $num);
+                }
+            }
+            pop3_cmd($s, 'QUIT');
+        } finally {
+            fclose($s);
+        }
+        // Guarda só os identificadores das mensagens que ainda estão na caixa
+        // (com «Apagar» desligado, uma caixa grande nunca volta a ser lida em duplicado)
+        $naCaixa = array_flip(array_values($uid));
+        $vistos  = $uid ? array_values(array_filter($vistos, fn ($x) => isset($naCaixa[$x]))) : array_slice($vistos, -1000);
+        setting_set('den_uidls', json_encode($vistos));
+        setting_set('den_erro', '');
+    } catch (Throwable $e) {
+        $res['erro'] = $e->getMessage();
+        if (setting('den_erro') !== $e->getMessage()) {
+            log_history('denuncias_erro', 'caixa de denúncias', $e->getMessage(), 'sistema');
+        }
+        setting_set('den_erro', $e->getMessage());
+    }
+    if ($res['lidas']) {
+        log_history('denuncias_lidas', 'caixa de denúncias', "{$res['lidas']} mensagens, {$res['denuncias']} denúncias", 'sistema');
+    }
+    return $res;
+}
+
+function den_pendentes(): int
+{
+    return (int)db()->query("SELECT COUNT(DISTINCT ip) FROM reports WHERE status = 'pendente'")->fetchColumn();
+}

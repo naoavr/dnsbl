@@ -1,0 +1,14 @@
+# Ficheiros gerados por ferramentas/construir.sh
+dist/
+
+# Dados e configuração locais (nunca no repositório)
+plataforma/config/config.php
+plataforma/config/segredos.key
+plataforma/data/*.sqlite*
+plataforma/data/zona/
+plataforma/data/copias/
+plataforma/data/atualizacoes/
+plataforma/data/ssl/
+plataforma/data/.*.lock
+plataforma/data/codigo-instalacao.txt
+*.tmp

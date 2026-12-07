@@ -1,0 +1,17 @@
+# DNSBL v2.9 — serviço systemd para o rbldnsd
+# Copiar para /etc/systemd/system/rbldnsd-dnsbl.service e ajustar:
+#   - IP_DO_SERVIDOR: IP público deste servidor DNS (porta 53 livre)
+#   - dnsbl.3rhost.pt: o nome da zona definido no backoffice
+[Unit]
+Description=rbldnsd - DNSBL dnsbl.3rhost.pt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/rbldnsd -n -r /var/lib/rbldnsd -u rbldnsd -b IP_DO_SERVIDOR/53 -c 60 -t 300 dnsbl.3rhost.pt:ip4set:dnsbl.zone
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

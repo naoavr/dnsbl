@@ -1,0 +1,2 @@
+DNSBL-TESTE-ACESSO
+Se consegue ler este ficheiro pelo browser, a pasta data/ está exposta.
