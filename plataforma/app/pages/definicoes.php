@@ -312,14 +312,28 @@ $zonaLocal = strpos(str_replace('\\', '/', $zoneFile), APP_ROOT . '/') !== 0;
                                     <?= dns_status_badge($srv['status']) ?>
                                 </div>
                                 <div class="muted small">
-                                    <?= $srv['ip'] !== '' ? h($srv['ip']) . ' · ' : '' ?>
+                                    <?= $srv['ip'] !== '' && count($srv['ips'] ?? []) <= 1 ? h($srv['ip']) . ' · ' : '' ?>
                                     <?= ($srv['status'] === 'ok' && $srv['version'] !== null) ? 'versão ' . (int)$srv['version'] . ' · ' : '' ?>
                                     <?= h($srv['detail']) ?>
                                 </div>
+                                <?php if (count($srv['ips'] ?? []) > 1): ?>
+                                    <ul class="muted small lista-ips">
+                                        <?php foreach ($srv['ips'] as $ipr): ?>
+                                            <li><span class="mono"><?= h($ipr['ip']) ?></span> · <?= dns_status_badge($ipr['status']) ?><?= !empty($ipr['informativo']) ? ' <span class="muted">(IPv6, informativo)</span>' : '' ?></li>
+                                        <?php endforeach; ?>
+                                    </ul>
+                                <?php endif; ?>
                             </li>
                         <?php endforeach; ?>
                     </ul>
                     <p class="muted small">Versão atual da zona: <?= (int)setting('zone_built_seq', '0') ?>. A consulta é feita diretamente a cada servidor (UDP 53).</p>
+                    <?php if (!empty($health['fora']['resultados'])): ?>
+                        <p class="muted small">Vista de fora (resolvers públicos, como os servidores de correio a veem):
+                            <?php foreach ($health['fora']['resultados'] as $fr): ?>
+                                <br><span class="mono"><?= h($fr['resolver']) ?></span>: <?= $fr['ok'] === false ? '<span class="texto-aviso">' . h($fr['detalhe']) . '</span>' : h($fr['detalhe']) ?>
+                            <?php endforeach; ?>
+                        </p>
+                    <?php endif; ?>
                     <?php if (!empty($health['delegacao']['aviso'])): ?>
                         <p class="note note-warn small"><?= h($health['delegacao']['aviso']) ?></p>
                     <?php elseif (!empty($health['delegacao']['ns'])): ?>

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install.sh — instalador do servidor DNSBL (v2.19)
+# install.sh — instalador do servidor DNSBL (v2.20)
 # Instala TUDO numa só VM/container: o site de gestão (backoffice) e o
 # servidor DNS da lista (rbldnsd), ambos no mesmo nome, ex.: dnsbl.3rhost.pt
 #
@@ -28,12 +28,14 @@
 # =============================================================================
 set -u
 
-VERSAO="2.19"
+VERSAO="2.20"
 DOMINIO=""
 NS_NOME=""
 IP_PUBLICO=""
 IP_ESCUTA=""
 ADMIN=""
+DNS_LIMITE_ENV="${DNS_LIMITE:-}"   # ex.: DNS_LIMITE=200 bash install.sh
+DNS_LIMITE=""          # pedidos DNS por segundo e por IP de origem (v2.20); vazio = 100
 MODO="instalar"
 
 DIR_SITE="/var/www/dnsbl"
@@ -109,7 +111,10 @@ if [ "$MODO" = "remover" ]; then
     rm -f "$UNIT_DNS" "$CRON" /etc/nginx/sites-enabled/dnsbl.conf /etc/nginx/sites-available/dnsbl.conf /etc/nginx/conf.d/dnsbl.conf \
           /etc/systemd/system/dnsbl-ssl.path /etc/systemd/system/dnsbl-ssl.service \
           /etc/systemd/system/dnsbl-ssl-estado.service /etc/systemd/system/dnsbl-ssl-estado.timer "$AGENTE" \
-          /etc/logrotate.d/dnsbl /usr/local/sbin/rbldnsd-dnsbl /etc/php/*/fpm/conf.d/99-dnsbl.ini /etc/php.d/99-dnsbl.ini
+          /etc/logrotate.d/dnsbl /usr/local/sbin/rbldnsd-dnsbl /etc/php/*/fpm/conf.d/99-dnsbl.ini /etc/php.d/99-dnsbl.ini \
+          /etc/systemd/system/dnsbl-limite-dns.service /etc/dnsbl/limite-dns.nft
+    systemctl disable --now dnsbl-limite-dns.service >/dev/null 2>&1
+    command -v nft >/dev/null 2>&1 && nft delete table inet dnsbl_limite >/dev/null 2>&1
     # O certbot guardou o gancho de renovação a apontar para o agente: sem isto, cada renovação terminava com erro
     for F in /etc/letsencrypt/renewal/*.conf; do
         [ -f "$F" ] && grep -q 'ssl-agente.php' "$F" && sed -i '/ssl-agente\.php/d' "$F"
@@ -138,6 +143,7 @@ perguntar() {
 }
 
 [ -r "$ESTADO" ] && . "$ESTADO"
+[ -n "$DNS_LIMITE_ENV" ] && DNS_LIMITE="$DNS_LIMITE_ENV"
 passo "Configuração"
 IP_DETETADO="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
 SUG_DOMINIO="${DOMINIO:-dnsbl.3rhost.pt}"; DOMINIO=""
@@ -338,6 +344,7 @@ DIR_SITE="${DIR_SITE}"
 PHP_USER="${PHP_USER}"
 NGINX_CONF="${NGINX_CONF}"
 PHP_SOCK="${PHP_SOCK}"
+DNS_LIMITE="${DNS_LIMITE}"
 EOF
 chmod 600 "$ESTADO"
 
@@ -599,6 +606,73 @@ else
     ok "Sem firewall local ativa"
 fi
 aviso "Na firewall do Proxmox/datacenter (ou no NAT), abra 53 (UDP e TCP), 80 e 443 para este servidor."
+
+# ---------- limite de pedidos DNS (v2.20) ----------
+# O rbldnsd responde a qualquer pedido, sem limite: um atacante podia usá-lo para amplificar tráfego
+# (pedido de ~50 bytes, resposta até ~360) com o IP da vítima falsificado. Uma tabela nftables própria
+# (inet dnsbl_limite, não mexe nas outras regras) limita os pedidos por IP de origem na porta 53.
+# Ficam de fora: redes locais e privadas, e os IPs de /etc/dnsbl/dns-confiaveis.txt e dos Protegidos (manuais).
+passo "Limite de pedidos DNS (nftables)"
+LIMITE="${DNS_LIMITE:-100}"
+[[ "$LIMITE" =~ ^[0-9]{1,6}$ ]] && [ "$LIMITE" -ge 10 ] || { aviso "DNS_LIMITE inválido («${LIMITE}»): usado 100."; LIMITE=100; }
+command -v nft >/dev/null 2>&1 || instalar_pacotes nftables
+mkdir -p /etc/dnsbl
+if [ ! -f /etc/dnsbl/dns-confiaveis.txt ]; then
+    cat > /etc/dnsbl/dns-confiaveis.txt << EOF
+# IPs ou redes (IPv4) que nunca são limitados ao consultar a DNSBL, um por linha.
+# Ponha aqui os IPs dos nós ISPmanager (ou dos resolvers que eles usam). Depois de alterar:
+#   systemctl restart dnsbl-limite-dns
+EOF
+fi
+CONF_IPS="$( { grep -Ev '^[[:space:]]*(#|$)' /etc/dnsbl/dns-confiaveis.txt; \
+    runuser -u "$PHP_USER" -- env DNSBL_SITE="$DIR_SITE" php -r 'require getenv("DNSBL_SITE") . "/app/bootstrap.php";
+        foreach (db()->query("SELECT cidr FROM protected WHERE origem = '"'"'manual'"'"' AND (ip_end - ip_start) < 65536") as $r) { echo $r["cidr"], "\n"; }' 2>/dev/null; } \
+    | tr -d ' \r' | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$' | sort -u | paste -sd, -)"
+cat > /etc/dnsbl/limite-dns.nft << EOF
+# Gerado pelo instalador da DNSBL v${VERSAO} — não editar à mão (é reescrito em cada instalação)
+table inet dnsbl_limite {}
+delete table inet dnsbl_limite
+table inet dnsbl_limite {
+    set confiaveis4 {
+        type ipv4_addr; flags interval; auto-merge
+        elements = { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10${CONF_IPS:+, ${CONF_IPS}} }
+    }
+    set pedidos4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+    set pedidos6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+    chain entrada {
+        type filter hook input priority -10; policy accept;
+        meta l4proto { udp, tcp } th dport 53 ip saddr @confiaveis4 accept
+        meta l4proto { udp, tcp } th dport 53 ip6 saddr { ::1, fc00::/7, fe80::/10 } accept
+        meta l4proto udp th dport 53 update @pedidos4 { ip saddr limit rate over ${LIMITE}/second burst $((LIMITE * 3)) packets } counter drop
+        meta l4proto udp th dport 53 update @pedidos6 { ip6 saddr limit rate over ${LIMITE}/second burst $((LIMITE * 3)) packets } counter drop
+    }
+}
+EOF
+chmod 644 /etc/dnsbl/limite-dns.nft
+cat > /etc/systemd/system/dnsbl-limite-dns.service << EOF
+# Gerado pelo instalador da DNSBL
+[Unit]
+Description=DNSBL - limite de pedidos DNS por IP (nftables)
+Before=${SERVICO_DNS}.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$(command -v nft || echo /usr/sbin/nft) -f /etc/dnsbl/limite-dns.nft
+ExecStop=$(command -v nft || echo /usr/sbin/nft) delete table inet dnsbl_limite
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+if nft -c -f /etc/dnsbl/limite-dns.nft >/dev/null 2>&1 && systemctl enable dnsbl-limite-dns.service >/dev/null 2>&1 && systemctl restart dnsbl-limite-dns.service >/dev/null 2>&1; then
+    ok "Pedidos DNS limitados a ${LIMITE}/s por IP (rajadas até $((LIMITE * 3))); de fora: redes privadas e $(echo "${CONF_IPS:-}" | tr ',' '\n' | grep -c . ) IP(s) confiáveis"
+    aviso "Acrescente os IPs dos nós ISPmanager em /etc/dnsbl/dns-confiaveis.txt (ou em Protegidos) e volte a correr o instalador."
+else
+    systemctl disable dnsbl-limite-dns.service >/dev/null 2>&1
+    aviso "Não foi possível aplicar o limite com nftables (container sem permissão?). Alternativa: na firewall do Proxmox, limite o UDP 53 por IP de origem."
+fi
 
 # ---------- testes ----------
 passo "Testes"

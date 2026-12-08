@@ -876,3 +876,6 @@ td .origem { margin-top: 2px; }
 .bar-fill.w90 { width: 90%; }
 .bar-fill.w95 { width: 95%; }
 .bar-fill.w100 { width: 100%; }
+
+/* v2.12: IPs de cada servidor de nomes */
+.lista-ips { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 2px; }

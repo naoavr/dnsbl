@@ -3,7 +3,7 @@ declare(strict_types=1);
 defined('APP_ROOT') || exit;
 
 /*
- * DNSBL v2.10 — verificação dos servidores DNS da zona.
+ * DNSBL v2.12 — verificação dos servidores DNS da zona.
  * Consulta cada servidor de nomes diretamente (UDP 53), sem passar por
  * resolvers, e compara a versão publicada com a última gerada.
  * Para não dar falsos alarmes: cada consulta tem 3 tentativas; se o nome do servidor não resolver,
@@ -74,7 +74,7 @@ function dns_query(string $server, string $name, int $type, float $timeout = 2.0
     $out = ['ok' => false, 'error' => '', 'rcode' => -1, 'aa' => false, 'a' => [], 'txt' => [], 'ns' => []];
     $id  = random_int(1, 65535);
 
-    $sock = @stream_socket_client('udp://' . $server . ':' . $port, $errno, $errstr, $timeout);
+    $sock = @stream_socket_client('udp://' . (strpos($server, ':') !== false ? '[' . $server . ']' : $server) . ':' . $port, $errno, $errstr, $timeout);
     if (!$sock) {
         $out['error'] = 'sem ligação (' . $errstr . ')';
         return $out;
@@ -159,6 +159,54 @@ function dns_query_tentativas(string $server, string $name, int $type): array
     return $r;
 }
 
+/** Gravidade de um estado, para escolher o pior entre os IPs de um servidor. */
+function dns_status_gravidade(string $st): int
+{
+    return ['ok' => 0, 'propagar' => 1, 'sem_versao' => 2, 'desatualizado' => 3, 'erro' => 4][$st] ?? 4;
+}
+
+/** Verifica um IP de um servidor de nomes: serve a zona e com que versão. */
+function dns_verificar_ip(string $ip, string $zone, int $built, bool $recent, string $host, array $atrasadoAntes): array
+{
+    $out = ['ip' => $ip, 'status' => 'erro', 'detail' => '', 'version' => null];
+    $a = dns_query_tentativas($ip, '2.0.0.127.' . $zone, DNS_TYPE_A);
+    if (!$a['ok']) {
+        $out['detail'] = "Não responde em {$ip} (UDP 53, " . DNS_TENTATIVAS . ' tentativas): ' . $a['error'] . '.';
+        return $out;
+    }
+    if ($a['rcode'] !== 0 || !in_array('127.0.0.2', $a['a'], true)) {
+        $out['detail'] = "Responde, mas não serve a zona {$zone} (a entrada de teste 127.0.0.2 não existe" . ($a['rcode'] > 0 ? ", código DNS {$a['rcode']}" : '') . ').';
+        return $out;
+    }
+    $t = dns_query_tentativas($ip, '3.0.0.127.' . $zone, DNS_TYPE_TXT);
+    $version = null;
+    foreach ($t['txt'] as $txt) {
+        if (preg_match('/versao (\d+)/', $txt, $m)) {
+            $version = (int)$m[1];
+        }
+    }
+    $out['version'] = $version;
+    if ($version === null) {
+        $out['status'] = 'sem_versao';
+        $out['detail'] = 'Serve a zona, mas sem registo de versão (zona gerada antes da v1.2 ou sincronização parada).';
+    } elseif ($version >= $built) {
+        $out['status'] = 'ok';
+        $out['detail'] = $version > $built
+            ? "Atualizado (tem a versão {$version}, superior à da base de dados, {$built}: base de dados reposta de uma cópia? A zona vai ser gerada de novo)."
+            : 'Atualizado.';
+    } elseif ($recent && (time() - (int)($atrasadoAntes[$host] ?? time())) < DNS_PROPAGATION_GRACE * 2) {
+        // «A propagar» só durante 10 minutos seguidos: com a zona a ser gerada sem parar,
+        // um servidor parado deixava de passar a «Desatualizado»
+        $out['status'] = 'propagar';
+        $out['detail'] = 'Ainda com a versão ' . $version . '; a atualização foi gerada há menos de 5 minutos.';
+        $out['atrasado_desde'] = (int)($atrasadoAntes[$host] ?? time());
+    } else {
+        $out['status'] = 'desatualizado';
+        $out['detail'] = 'Continua com a versão ' . $version . ' (atual: ' . $built . '). Verifique a sincronização.';
+    }
+    return $out;
+}
+
 /** Verifica todos os servidores de nomes definidos e devolve o resultado ($prev: verificação anterior). */
 function dns_health_check(?array $prev = null): array
 {
@@ -181,53 +229,54 @@ function dns_health_check(?array $prev = null): array
 
     $servers = [];
     foreach ($hosts as $host) {
+        // Todos os IPv4 do nome (v2.12: antes só o primeiro) e também os IPv6
         $ips = @gethostbynamel($host) ?: [];
         if (!$ips) {
             usleep(500000);
             $ips = @gethostbynamel($host) ?: [];
         }
+        $ips6 = [];
+        foreach ((@dns_get_record($host, DNS_AAAA) ?: []) as $r6) {
+            if (!empty($r6['ipv6']) && filter_var($r6['ipv6'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+                $ips6[] = strtolower($r6['ipv6']);
+            }
+        }
+        $ips6 = array_values(array_unique($ips6));
         $nota = '';
-        if (!$ips && isset($ipAntes[$host])) {
+        if (!$ips && !$ips6 && isset($ipAntes[$host])) {
             // O resolver deste servidor falhou agora: verifica o IP da última verificação
             $ips  = [$ipAntes[$host]];
             $nota = " (o nome não resolveu agora neste servidor; foi usado o IP anterior {$ipAntes[$host]})";
         }
-        $srv = ['host' => $host, 'ip' => $ips[0] ?? '', 'status' => 'erro', 'version' => null, 'detail' => ''];
+        $srv = ['host' => $host, 'ip' => $ips[0] ?? ($ips6[0] ?? ''), 'status' => 'erro', 'version' => null, 'detail' => '', 'ips' => []];
 
-        if (!$ips) {
+        if (!$ips && !$ips6) {
             $srv['detail'] = "O nome {$host} não resolve para nenhum IP, a partir do servidor da plataforma (pode ser uma falha do DNS local, ou o nome não existe).";
         } else {
-            $a = dns_query_tentativas($srv['ip'], '2.0.0.127.' . $zone, DNS_TYPE_A);
-            if (!$a['ok']) {
-                $srv['detail'] = "Não responde em {$srv['ip']} (UDP 53, " . DNS_TENTATIVAS . ' tentativas): ' . $a['error'] . '.';
-            } elseif ($a['rcode'] !== 0 || !in_array('127.0.0.2', $a['a'], true)) {
-                $srv['detail'] = "Responde, mas não serve a zona {$zone} (a entrada de teste 127.0.0.2 não existe" . ($a['rcode'] > 0 ? ", código DNS {$a['rcode']}" : '') . ').';
-            } else {
-                $t = dns_query_tentativas($srv['ip'], '3.0.0.127.' . $zone, DNS_TYPE_TXT);
-                $version = null;
-                foreach ($t['txt'] as $txt) {
-                    if (preg_match('/versao (\d+)/', $txt, $m)) {
-                        $version = (int)$m[1];
-                    }
+            // O estado do servidor vem dos IPv4 (o pior de todos). Os IPv6 só contam se não houver IPv4:
+            // sem IPv6 neste servidor, uma falha por IPv6 não diz nada sobre o servidor DNS
+            $principais = $ips ?: $ips6;
+            $pior = null;
+            foreach (array_merge($ips, $ips6) as $ip) {
+                $r = dns_verificar_ip($ip, $zone, $built, $recent, $host, $atrasadoAntes);
+                $r['informativo'] = $ips && strpos($ip, ':') !== false;
+                $srv['ips'][] = $r;
+                if (!in_array($ip, $principais, true)) {
+                    continue;
                 }
-                $srv['version'] = $version;
-                if ($version === null) {
-                    $srv['status'] = 'sem_versao';
-                    $srv['detail'] = 'Serve a zona, mas sem registo de versão (zona gerada antes da v1.2 ou sincronização parada).';
-                } elseif ($version >= $built) {
-                    $srv['status'] = 'ok';
-                    $srv['detail'] = $version > $built
-                        ? "Atualizado (tem a versão {$version}, superior à da base de dados, {$built}: base de dados reposta de uma cópia? A zona vai ser gerada de novo)."
-                        : 'Atualizado.';
-                } elseif ($recent && (time() - (int)($atrasadoAntes[$host] ?? time())) < DNS_PROPAGATION_GRACE * 2) {
-                    // «A propagar» só durante 10 minutos seguidos: com a zona a ser gerada sem parar,
-                    // um servidor parado deixava de passar a «Desatualizado»
-                    $srv['status'] = 'propagar';
-                    $srv['detail'] = 'Ainda com a versão ' . $version . '; a atualização foi gerada há menos de 5 minutos.';
-                    $srv['atrasado_desde'] = (int)($atrasadoAntes[$host] ?? time());
-                } else {
-                    $srv['status'] = 'desatualizado';
-                    $srv['detail'] = 'Continua com a versão ' . $version . ' (atual: ' . $built . '). Verifique a sincronização.';
+                if ($pior === null || dns_status_gravidade($r['status']) > dns_status_gravidade($pior['status'])) {
+                    $pior = $r;
+                }
+            }
+            $srv['status']  = $pior['status'];
+            $srv['detail']  = (count($principais) > 1 ? "{$pior['ip']}: " : '') . $pior['detail'];
+            $srv['version'] = $pior['version'];
+            if (!empty($pior['atrasado_desde'])) {
+                $srv['atrasado_desde'] = $pior['atrasado_desde'];
+            }
+            foreach ($srv['ips'] as $r) {
+                if ($r['informativo'] && $r['status'] !== 'ok') {
+                    $srv['detail'] .= " IPv6 {$r['ip']}: {$r['detail']} (só informativo: pode faltar IPv6 no servidor da plataforma).";
                 }
             }
         }
@@ -278,6 +327,10 @@ function dns_health_run(): array
     if (empty($res['delegacao']['em']) || (int)$res['delegacao']['em'] < time() - 3600) {
         $res['delegacao'] = dns_delegacao_verificar();
     }
+    $res['fora'] = $prev['fora'] ?? null;
+    if (empty($res['fora']['em']) || (int)$res['fora']['em'] < time() - 900) {
+        $res['fora'] = dns_visto_de_fora((int)$res['built']);
+    }
     setting_set('dns_health', json_encode($res, JSON_UNESCAPED_UNICODE));
     return $res;
 }
@@ -307,6 +360,39 @@ function dns_delegacao_verificar(): array
         }
     }
     $out['aviso'] = ''; // sem acesso a resolvers públicos: nada a dizer
+    return $out;
+}
+
+/**
+ * A lista vista de fora (v2.12): consulta 2.0.0.127.<zona> e a versão através de resolvers públicos
+ * (com recursão), como fazem os servidores de correio. Informativo: nunca gera alertas.
+ */
+function dns_visto_de_fora(int $built): array
+{
+    $zona = setting('zone');
+    $out = ['em' => time(), 'resultados' => []];
+    foreach (DNS_RESOLVERS_PUBLICOS as $r) {
+        $q = dns_query($r, '2.0.0.127.' . $zona, DNS_TYPE_A, 2.5, 53, true);
+        if (!$q['ok']) {
+            $out['resultados'][] = ['resolver' => $r, 'ok' => null, 'detalhe' => 'sem resposta do resolver'];
+            continue;
+        }
+        if ($q['rcode'] !== 0 || !in_array('127.0.0.2', $q['a'], true)) {
+            $out['resultados'][] = ['resolver' => $r, 'ok' => false, 'detalhe' => $q['rcode'] === 2
+                ? 'SERVFAIL: o resolver não conseguiu falar com os servidores da zona'
+                : ($q['rcode'] === 3 ? 'NXDOMAIN: a entrada de teste não existe vista daqui (delegação ou cache negativa)' : 'resposta sem a entrada de teste 127.0.0.2')];
+            continue;
+        }
+        $t = dns_query($r, '3.0.0.127.' . $zona, DNS_TYPE_TXT, 2.5, 53, true);
+        $v = null;
+        foreach ($t['txt'] ?? [] as $txt) {
+            if (preg_match('/versao (\d+)/', $txt, $m)) {
+                $v = (int)$m[1];
+            }
+        }
+        $out['resultados'][] = ['resolver' => $r, 'ok' => true, 'versao' => $v,
+            'detalhe' => 'responde' . ($v !== null ? " (versão {$v}" . ($v < $built ? ', em cache' : '') . ')' : '')];
+    }
     return $out;
 }
 

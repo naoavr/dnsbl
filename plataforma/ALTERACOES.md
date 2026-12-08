@@ -1,5 +1,19 @@
 # DNSBL — Alterações
 
+## v2.12
+
+Para ativar o limite de pedidos DNS, volte a correr o instalador (`install.sh`, v2.20) no servidor.
+
+- **Limite de pedidos DNS (instalador v2.20):** uma tabela nftables própria (`inet dnsbl_limite`) limita os pedidos à porta 53 a 100 por segundo por IP de origem, com rajadas até 300. Sem isto, o servidor podia ser usado para amplificar ataques com IPs falsificados.
+  - Não mexe nas outras regras da firewall.
+  - Ficam de fora as redes locais e privadas, os IPs de `/etc/dnsbl/dns-confiaveis.txt` e os Protegidos manuais.
+  - O limite muda-se com `DNS_LIMITE=200 bash install.sh` e fica guardado.
+  - Corre como serviço `dnsbl-limite-dns`. Num container sem permissão para nftables, o instalador avisa e continua.
+- **Verificação dos servidores DNS:**
+  - verifica todos os IPv4 de cada servidor de nomes (antes só o primeiro); o estado é o do pior;
+  - os IPv6 também são verificados, mas só contam se o servidor não tiver IPv4;
+  - nova linha «Vista de fora» em Definições, com a entrada de teste e a versão consultadas através de resolvers públicos (1.1.1.1, 8.8.8.8, 9.9.9.9), como os servidores de correio a veem. É só informativa e nunca gera alertas.
+
 ## v2.11
 
 Segunda ronda de correções da revisão de 7 de dezembro (os achados de gravidade baixa e as melhorias). Para atualizar o agente SSL (v1.4), o rbldnsd e os serviços, volte a correr o instalador (`install.sh`, v2.19) no servidor.
