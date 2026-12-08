@@ -447,6 +447,7 @@ function den_tratar_mensagem(string $raw): int
     }
 
     $n = 0;
+    $comEmail = []; // denúncias que guardam o email recebido (prova para as queixas ao abuse)
     foreach (array_slice($anexadas, 0, 10) as $sub) {
         [$sh] = mime_partir($sub);
         $assunto = mb_substr(mime_texto(mime_cab($sh, 'subject')), 0, 200);
@@ -482,7 +483,8 @@ function den_tratar_mensagem(string $raw): int
             $st->execute([$msgid, $ip]);
             if ($st->fetchColumn()) {
                 $ins->execute([now(), $reporter, $ip, $ptr, $remet, $assunto, $data, 'repetida', 'A mesma mensagem (Message-ID) já tinha sido denunciada.']);
-                $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, (int)$db->lastInsertId()]);
+                $comEmail[] = (int)$db->lastInsertId();
+                $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, end($comEmail)]);
                 continue;
             }
         }
@@ -499,8 +501,76 @@ function den_tratar_mensagem(string $raw): int
             $det .= " Nome reverso de {$pv} confirmado ({$ptr}): provável serviço legítimo abusado.";
         }
         $ins->execute([now(), $reporter, $ip, $ptr, $remet, $assunto, $data, $estado, $det]);
-        $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, (int)$db->lastInsertId()]);
+        $comEmail[] = (int)$db->lastInsertId();
+        $db->prepare('UPDATE reports SET msgid = ?, dominio = ? WHERE id = ?')->execute([$msgid, $dominio, end($comEmail)]);
         $n++;
+    }
+    if ($comEmail && ($f = den_guardar_email($raw)) !== '') {
+        $up = $db->prepare('UPDATE reports SET eml = ? WHERE id = ?');
+        foreach ($comEmail as $rid) {
+            $up->execute([$f, $rid]);
+        }
+        // Fornecedores protegidos: queixa automática, se estiver ligada
+        if (setting('queixas_ativas') === '1' && setting('queixas_auto_fornecedores') === '1') {
+            foreach ($comEmail as $rid) {
+                $st = $db->prepare("SELECT * FROM reports WHERE id = ? AND status = 'fornecedor'");
+                $st->execute([$rid]);
+                if ($rep = $st->fetch()) {
+                    queixa_pedir($rep, 'fornecedor', 'sistema');
+                }
+            }
+        }
+    }
+    return $n;
+}
+
+/** Pasta dos emails de denúncia guardados (data/denuncias/AAAA-MM). */
+const DEN_EMAILS_DIAS = 180; // os emails guardados são apagados ao fim de 180 dias
+
+/** Guarda o email da denúncia tal como chegou (comprimido). Devolve o caminho relativo a data/, ou ''. */
+function den_guardar_email(string $raw): string
+{
+    $rel = 'denuncias/' . date('Y-m') . '/' . sha1($raw) . '.eml.gz';
+    $f = APP_ROOT . '/data/' . $rel;
+    if (!is_file($f)) {
+        if (!is_dir(dirname($f)) && !@mkdir(dirname($f), 0750, true)) {
+            return '';
+        }
+        if (@file_put_contents($f . '.tmp', gzencode($raw, 6)) === false || !@rename($f . '.tmp', $f)) {
+            @unlink($f . '.tmp');
+            return '';
+        }
+    }
+    return $rel;
+}
+
+/** Lê um email de denúncia guardado, ou null se já não existir. */
+function den_ler_email(string $rel): ?string
+{
+    if ($rel === '' || !preg_match('#^denuncias/\d{4}-\d{2}/[0-9a-f]{40}\.eml\.gz$#', $rel)) {
+        return null;
+    }
+    $f = APP_ROOT . '/data/' . $rel;
+    $c = is_file($f) ? @file_get_contents($f) : false;
+    $d = $c !== false ? @gzdecode($c) : false;
+    return $d === false ? null : $d;
+}
+
+/** Apaga os emails de denúncia com mais de DEN_EMAILS_DIAS dias (tarefa cron). */
+function den_emails_limpar(): int
+{
+    $n = 0;
+    $limite = time() - DEN_EMAILS_DIAS * 86400;
+    foreach (glob(APP_ROOT . '/data/denuncias/*/*.eml.gz') ?: [] as $f) {
+        if (filemtime($f) < $limite && @unlink($f)) {
+            $n++;
+        }
+    }
+    foreach (glob(APP_ROOT . '/data/denuncias/*', GLOB_ONLYDIR) ?: [] as $d) {
+        @rmdir($d);
+    }
+    if ($n) {
+        db()->prepare("UPDATE reports SET eml = '' WHERE eml <> '' AND received_at < ?")->execute([date('Y-m-d H:i:s', $limite)]);
     }
     return $n;
 }

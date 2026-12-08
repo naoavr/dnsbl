@@ -1,5 +1,23 @@
 # DNSBL — Alterações
 
+## v2.13
+
+**Queixas ao abuse do operador.** Quando um IP é bloqueado a partir de uma denúncia, a plataforma envia uma queixa ao contacto de abuse do operador da rede, com o email da denúncia em anexo, tal como o cliente o enviou (é a prova).
+
+- **Ativar:** em Alertas → «Queixas ao abuse do operador» (desligado por omissão). Usa o servidor de email já configurado em Alertas.
+- **Contacto de abuse:** obtido do RDAP, os registos oficiais de IPs (RIPE, ARIN, APNIC, LACNIC, AFRINIC), e guardado por rede durante 30 dias. Aparece no cartão de cada denúncia pendente.
+- **Nas Denúncias:**
+  - ao bloquear, a caixa «Enviar queixa ao abuse» vem marcada;
+  - para spam de fornecedores protegidos (Gmail, SendGrid…), que não podem ser bloqueados, há o botão «Enviar queixa ao abuse» em Tratadas; pode também ser automático (opção em Alertas). A queixa indica a conta responsável (o remetente e o domínio DKIM);
+  - novo separador «Queixas ao abuse», com cada queixa, o destino e o estado.
+- **Servidores próprios:** nunca geram queixas para fora. Uma denúncia de spam enviado por um servidor nosso gera um alerta para nós (no máximo um por hora).
+- **Limites:**
+  - uma queixa por IP (ou por conta, nos fornecedores) a cada 30 dias; as repetidas ficam registadas, mas não são reenviadas;
+  - máximo de 50 por dia; as restantes ficam para o dia seguinte.
+  
+  As queixas são enviadas pela tarefa cron, e uma falha de envio volta a tentar mais tarde (até 5 vezes).
+- **Emails das denúncias:** são guardados comprimidos em `data/denuncias/` durante 180 dias e depois apagados automaticamente. As denúncias recebidas antes desta versão não têm o email guardado e não podem gerar queixa.
+
 ## v2.12
 
 Para ativar o limite de pedidos DNS, volte a correr o instalador (`install.sh`, v2.20) no servidor.

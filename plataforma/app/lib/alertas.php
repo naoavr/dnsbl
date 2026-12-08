@@ -37,8 +37,12 @@ function alertas_configurados(): bool
     return setting('smtp_host') !== '' && filter_var(setting('email_de'), FILTER_VALIDATE_EMAIL) && alertas_destinatarios();
 }
 
-/** Envia uma mensagem de texto por SMTP. Lança exceção com a resposta do servidor em caso de erro. */
-function smtp_enviar(array $para, string $assunto, string $texto): void
+/**
+ * Envia uma mensagem de texto por SMTP. Lança exceção com a resposta do servidor em caso de erro.
+ * $opc: 'anexos' => [['nome' => …, 'dados' => email completo]] (anexados como message/rfc822),
+ *       'auto' => false para não marcar como Auto-Submitted (queixas ao abuse).
+ */
+function smtp_enviar(array $para, string $assunto, string $texto, array $opc = []): void
 {
     $host = setting('smtp_host');
     $port = (int)setting('smtp_port', '587');
@@ -154,16 +158,45 @@ function smtp_enviar(array $para, string $assunto, string $texto): void
         }
         $cmd('DATA', [354]);
         $dominio = substr(strrchr($de, '@'), 1);
-        $msg = 'From: DNSBL <' . $de . ">\r\n"
+        $cab = 'From: DNSBL <' . $de . ">\r\n"
              . 'To: ' . implode(', ', $para) . "\r\n"
              . 'Subject: ' . mb_encode_mimeheader($assunto, 'UTF-8', 'B', "\r\n") . "\r\n"
              . 'Date: ' . date('r') . "\r\n"
              . 'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $dominio . ">\r\n"
              . "MIME-Version: 1.0\r\n"
-             . "Content-Type: text/plain; charset=UTF-8\r\n"
-             . "Content-Transfer-Encoding: base64\r\n"
-             . "Auto-Submitted: auto-generated\r\n\r\n"
+             . (($opc['auto'] ?? true) ? "Auto-Submitted: auto-generated\r\n" : '');
+        $textoParte = "Content-Type: text/plain; charset=UTF-8\r\n"
+             . "Content-Transfer-Encoding: base64\r\n\r\n"
              . chunk_split(base64_encode($texto), 76, "\r\n");
+        if (empty($opc['anexos'])) {
+            $msg = $cab . $textoParte;
+        } else {
+            $fronteira = '=_dnsbl_' . bin2hex(random_bytes(12));
+            $msg = $cab . "Content-Type: multipart/mixed; boundary=\"{$fronteira}\"\r\n\r\n"
+                 . "This is a multi-part message in MIME format.\r\n"
+                 . "--{$fronteira}\r\n" . $textoParte;
+            foreach ($opc['anexos'] as $an) {
+                $nome  = preg_replace('/[^A-Za-z0-9._-]/', '_', (string)($an['nome'] ?? 'mensagem.eml'));
+                $dados = preg_replace('/\r?\n/', "\r\n", (string)$an['dados']);
+                $longa = (bool)preg_match('/[^\r\n]{999,}/', $dados);
+                $msg .= "--{$fronteira}\r\n";
+                if (!$longa) {
+                    // message/rfc822 tal como recebido (os sistemas de abuse leem-no diretamente)
+                    $msg .= "Content-Type: message/rfc822; name=\"{$nome}\"\r\n"
+                          . "Content-Disposition: attachment; filename=\"{$nome}\"\r\n\r\n"
+                          . rtrim($dados, "\r\n") . "\r\n";
+                } else {
+                    // Linhas acima do limite do SMTP (998): vai codificado, sem alterar o conteúdo
+                    $msg .= "Content-Type: application/octet-stream; name=\"{$nome}\"\r\n"
+                          . "Content-Transfer-Encoding: base64\r\n"
+                          . "Content-Disposition: attachment; filename=\"{$nome}\"\r\n\r\n"
+                          . chunk_split(base64_encode((string)$an['dados']), 76, "\r\n");
+                }
+            }
+            $msg .= "--{$fronteira}--\r\n";
+        }
+        // «Dot-stuffing» (RFC 5321): uma linha que comece por «.» leva outro ponto
+        $msg = preg_replace('/(^|\r\n)\./', '$1..', $msg);
         $resta();
         fwrite($s, $msg . ".\r\n");
         $cmd(null, [250], 'a mensagem');
@@ -322,6 +355,22 @@ function alertas_verificar(): void
         if ($linhas && alerta_enviar('Novas denúncias de spam', "Há denúncias novas por decidir:\n" . implode("\n", $linhas) . "\n\nDecida em Lista negra → Denúncias.")) {
             $estado['denuncias'] = $ultimaDen;
             $estado['denuncias_em'] = time();
+        }
+    }
+
+    // Spam enviado por um servidor próprio (um cliente nosso ou uma conta comprometida): alerta logo,
+    // em vez de queixa para fora. No máximo um email por hora, com todos os casos novos.
+    $ultimoProprio = (int)db()->query("SELECT COALESCE(MAX(id), 0) FROM reports WHERE status = 'proprio'")->fetchColumn();
+    if (!isset($estado['proprio'])) {
+        $estado['proprio'] = $ultimoProprio;
+    } elseif ($ultimoProprio > (int)$estado['proprio'] && (int)($estado['proprio_em'] ?? 0) < time() - 3600) {
+        $st = db()->prepare("SELECT ip, ptr, reporter, spam_from, spam_subject FROM reports WHERE status = 'proprio' AND id > ? ORDER BY id LIMIT 20");
+        $st->execute([(int)$estado['proprio']]);
+        $linhas = array_map(fn ($r) => "  {$r['ip']}" . ($r['ptr'] !== '' && $r['ptr'] !== '-' ? " ({$r['ptr']})" : '') . " — de {$r['spam_from']}: «{$r['spam_subject']}» (denunciado por {$r['reporter']})", $st->fetchAll());
+        if ($linhas && alerta_enviar('Spam enviado por um servidor próprio', "Foram denunciadas mensagens de spam enviadas por servidores nossos (pode ser um cliente a enviar spam ou uma conta comprometida):\n"
+            . implode("\n", $linhas) . "\n\nVeja em Lista negra → Denúncias → Tratadas. Não foi enviada nenhuma queixa para fora.")) {
+            $estado['proprio'] = $ultimoProprio;
+            $estado['proprio_em'] = time();
         }
     }
 

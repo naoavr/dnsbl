@@ -326,6 +326,7 @@ function history_labels(): array
         'utilizador_ativado'     => 'Utilizador ativado',
         'utilizador_eliminado'   => 'Utilizador eliminado',
         'alerta_enviado'         => 'Alerta enviado',
+        'queixa_enviada'         => 'Queixa ao abuse enviada',
         'alerta_falhou'          => 'Alerta não enviado',
         'copia_criada'           => 'Cópia de segurança criada',
         'copia_falhou'           => 'Cópia de segurança falhada',

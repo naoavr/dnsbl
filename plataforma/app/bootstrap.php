@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 define('APP_ROOT', dirname(__DIR__));
-define('APP_VERSION', '2.12');
+define('APP_VERSION', '2.13');
 
 // config/config.php é criado a partir do exemplo na primeira utilização e nunca é
 // substituído por atualizações (os pacotes só trazem config.exemplo.php).
@@ -39,6 +39,7 @@ require APP_ROOT . '/app/lib/utilizacao.php';
 require APP_ROOT . '/app/lib/remocoes.php';
 require APP_ROOT . '/app/lib/dominios.php';
 require APP_ROOT . '/app/lib/denuncias.php';
+require APP_ROOT . '/app/lib/queixas.php';
 
 // Erros fatais: página simples com a causa provável, em vez de um «HTTP 500» sem explicação.
 if (PHP_SAPI !== 'cli') {

@@ -76,6 +76,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'queixas') {
+    $max = (int)($_POST['queixas_max_dia'] ?? 50);
+    $dias = (int)($_POST['queixas_repetir_dias'] ?? 30);
+    if ($max < 1 || $max > 500 || $dias < 1 || $dias > 365) {
+        flash('error', 'Valores inválidos: máximo por dia entre 1 e 500, intervalo entre 1 e 365 dias.');
+    } else {
+        setting_set('queixas_ativas', !empty($_POST['queixas_ativas']) ? '1' : '0');
+        setting_set('queixas_auto_fornecedores', !empty($_POST['queixas_auto_fornecedores']) ? '1' : '0');
+        setting_set('queixas_max_dia', (string)$max);
+        setting_set('queixas_repetir_dias', (string)$dias);
+        log_history('definicoes_alteradas', 'queixas ao abuse', setting('queixas_ativas') === '1' ? "ativas (máx. {$max}/dia, 1 a cada {$dias} dias)" : 'desligadas');
+        flash('success', 'Queixas ao abuse: configuração guardada.');
+    }
+    redirect(url('alertas'));
+}
+
 $recentes = db()->query("SELECT * FROM history WHERE action IN ('alerta_enviado', 'alerta_falhou') ORDER BY id DESC LIMIT 15")->fetchAll();
 $val = fn (string $k) => h($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST[$k]) ? (string)$_POST[$k] : setting($k));
 ?>
@@ -159,10 +175,27 @@ $val = fn (string $k) => h($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST
                     <div><dt>Cópia diária falhada</dt><dd>uma vez por erro</dd></div>
                     <div><dt>Denúncias novas</dt><dd>no máximo uma vez por hora</dd></div>
                     <div><dt>Pedidos de remoção novos</dt><dd>resumo, no máximo uma vez por hora</dd></div>
+                    <div><dt>Spam de um servidor próprio</dt><dd>no máximo uma vez por hora</dd></div>
                 </dl>
                 <p class="muted small">Os alertas são enviados pela tarefa cron. Depois de uma falha de envio, ficam 15 minutos em pausa.</p>
             </div>
         </section>
+        <form class="card" method="post" action="<?= h(url('alertas')) ?>">
+            <?= csrf_field() ?><input type="hidden" name="acao" value="queixas">
+            <header class="card-head">
+                <div><h2>Queixas ao abuse do operador</h2><p class="muted">Usa o servidor de email configurado acima</p></div>
+                <button class="btn btn-primary btn-sm" type="submit">Guardar</button>
+            </header>
+            <div class="card-body form-stack">
+                <label class="check"><input type="checkbox" name="queixas_ativas" value="1"<?= setting('queixas_ativas') === '1' ? ' checked' : '' ?>> Enviar queixas ao abuse do operador</label>
+                <label class="check"><input type="checkbox" name="queixas_auto_fornecedores" value="1"<?= setting('queixas_auto_fornecedores') === '1' ? ' checked' : '' ?>> Enviar automaticamente as queixas de spam vindo de fornecedores protegidos</label>
+                <div class="field-row">
+                    <label class="field"><span>Máximo por dia</span><input type="number" name="queixas_max_dia" min="1" max="500" value="<?= h(setting('queixas_max_dia', '50')) ?>"></label>
+                    <label class="field"><span>Uma por IP a cada (dias)</span><input type="number" name="queixas_repetir_dias" min="1" max="365" value="<?= h(setting('queixas_repetir_dias', '30')) ?>"></label>
+                </div>
+                <p class="muted small">Ao bloquear um IP nas Denúncias, a queixa vai para o contacto de abuse do operador da rede (obtido do RDAP), com o email da denúncia em anexo, tal como o cliente o enviou. Nos fornecedores protegidos (Gmail, SendGrid…) a queixa indica a conta responsável. Os servidores próprios nunca geram queixas para fora: geram um alerta para nós. As queixas são enviadas pela tarefa cron; as que passam do limite diário ficam para o dia seguinte.</p>
+            </div>
+        </form>
     </div>
 </div>
 

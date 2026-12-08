@@ -31,7 +31,7 @@ function db(): PDO
  * mudar (tabelas, colunas, índices ou definições novas): as migrações só correm quando a base de dados
  * está numa versão anterior, e correm uma só vez, dentro de uma transação exclusiva.
  */
-const DB_ESQUEMA = 2; // 2: v2.11 (providers.ptr_suffix, índices de public_hits e login_attempts)
+const DB_ESQUEMA = 3; // 2: v2.11 (providers.ptr_suffix, índices); 3: v2.13 (queixas ao abuse)
 
 function db_migrate(PDO $pdo): void
 {
@@ -247,6 +247,42 @@ function db_migrar_esquema(PDO $pdo): void
         $pdo->exec('ALTER TABLE users ADD COLUMN totp_ultimo INTEGER NOT NULL DEFAULT 0');
     }
 
+    // v2.13: queixas ao abuse do operador, contactos de abuse (RDAP) e o email de cada denúncia
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS queixas (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at  TEXT NOT NULL,
+            report_id   INTEGER NOT NULL DEFAULT 0,
+            ip          TEXT NOT NULL DEFAULT '',
+            chave       TEXT NOT NULL DEFAULT '',
+            tipo        TEXT NOT NULL DEFAULT 'bloqueio',
+            destino     TEXT NOT NULL DEFAULT '',
+            estado      TEXT NOT NULL DEFAULT 'pendente',
+            detalhe     TEXT NOT NULL DEFAULT '',
+            tentativas  INTEGER NOT NULL DEFAULT 0,
+            enviada_em  TEXT,
+            pedida_por  TEXT NOT NULL DEFAULT ''
+        )
+    ");
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_queixas_estado ON queixas (estado, id)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_queixas_chave ON queixas (chave, estado, enviada_em)');
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS rdap_cache (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip_start    INTEGER NOT NULL,
+            ip_end      INTEGER NOT NULL,
+            abuse       TEXT NOT NULL DEFAULT '',
+            rede        TEXT NOT NULL DEFAULT '',
+            nome        TEXT NOT NULL DEFAULT '',
+            fetched_at  TEXT NOT NULL
+        )
+    ");
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_rdap ON rdap_cache (ip_start, ip_end)');
+    $colsR2 = array_column($pdo->query('PRAGMA table_info(reports)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('eml', $colsR2, true)) {
+        $pdo->exec("ALTER TABLE reports ADD COLUMN eml TEXT NOT NULL DEFAULT ''");
+    }
+
     // v2.11: denúncias com o Message-ID e o domínio responsável; nome reverso dos pedidos de remoção
     $colsR = array_column($pdo->query('PRAGMA table_info(reports)')->fetchAll(PDO::FETCH_ASSOC), 'name');
     if (!in_array('msgid', $colsR, true)) {
@@ -317,7 +353,11 @@ function db_migrar_esquema(PDO $pdo): void
         'zone_change_seq'      => '0',
         'zone_built_seq'       => '0',
         'cron_last_run'        => '',
-        'cron_cli_em'          => '',    // v2.10: última execução pela tarefa cron (linha de comandos)
+        'cron_cli_em'          => '',
+        'queixas_ativas'       => '0',   // v2.13: queixas ao abuse do operador
+        'queixas_auto_fornecedores' => '0',
+        'queixas_max_dia'      => '50',
+        'queixas_repetir_dias' => '30',
         'txt_contact'          => '',
         'dns_health'           => '',
         'github_repo'          => 'naoavr/dnsbl',

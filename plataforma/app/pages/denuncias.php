@@ -68,6 +68,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect(url('denuncias'));
     }
 
+    if ($acao === 'queixa') {
+        // Queixa para uma denúncia de fornecedor protegido (Tratadas)
+        $st = $db->prepare("SELECT * FROM reports WHERE id = ? AND status = 'fornecedor'");
+        $st->execute([(int)($_POST['id'] ?? 0)]);
+        $rep = $st->fetch();
+        if (!$rep || setting('queixas_ativas') !== '1') {
+            flash('error', 'Não é possível enviar esta queixa (as queixas estão desligadas em Alertas, ou a denúncia não é de um fornecedor protegido).');
+        } else {
+            $m = queixa_pedir($rep, 'fornecedor', username());
+            flash($m === '' ? 'success' : 'warn', $m === '' ? 'Queixa posta na fila: será enviada pela tarefa cron.' : 'Queixa não enviada: ' . $m);
+        }
+        redirect(url('denuncias', ['aba' => 'tratadas']));
+    }
+
     if ($acao === 'bloquear' || $acao === 'ignorar') {
         $ip = (string)($_POST['ip'] ?? '');
         $st = $db->prepare("SELECT id FROM reports WHERE ip = ? AND status = 'pendente'");
@@ -97,7 +111,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             zone_write_flash();
             $novo = 'bloqueado';
-            flash('success', "{$ip} bloqueado (" . count($ids) . ' ' . (count($ids) === 1 ? 'denúncia' : 'denúncias') . ').');
+            $notaQueixa = '';
+            if (setting('queixas_ativas') === '1' && !empty($_POST['queixa'])) {
+                // A queixa leva o email da denúncia mais recente deste IP
+                $st = $db->prepare("SELECT * FROM reports WHERE ip = ? AND status = 'pendente' AND eml <> '' ORDER BY id DESC LIMIT 1");
+                $st->execute([$ip]);
+                $rep = $st->fetch();
+                $m = $rep ? queixa_pedir($rep, 'bloqueio', username()) : 'nenhuma destas denúncias tem o email guardado (recebidas antes da v2.13).';
+                $notaQueixa = $m === '' ? ' A queixa ao abuse do operador foi posta na fila (enviada pela tarefa cron).' : ' Queixa não enviada: ' . $m;
+            }
+            flash('success', "{$ip} bloqueado (" . count($ids) . ' ' . (count($ids) === 1 ? 'denúncia' : 'denúncias') . ').' . $notaQueixa);
         } else {
             $novo = 'ignorado';
             flash('success', "Denúncias de {$ip} ignoradas.");
@@ -124,6 +147,10 @@ foreach ($stD as $row) {
 }
 $assuntos = $db->prepare("SELECT spam_subject, spam_from FROM reports WHERE ip = ? AND status = 'pendente' ORDER BY id DESC LIMIT 3");
 $tratadas = $db->query("SELECT * FROM reports WHERE status <> 'pendente' ORDER BY id DESC LIMIT 100")->fetchAll();
+$queixasAtivas = setting('queixas_ativas') === '1';
+$queixaIp = queixas_por_ip(array_merge(array_column($grupos, 'ip'), array_column($tratadas, 'ip')));
+$listaQueixas = $aba === 'queixas' ? $db->query('SELECT * FROM queixas ORDER BY id DESC LIMIT 100')->fetchAll() : [];
+$rotQueixa = ['pendente' => ['warn', 'Na fila'], 'enviada' => ['ok', 'Enviada'], 'ignorada' => ['neutral', 'Repetida'], 'erro' => ['danger', 'Não enviada']];
 $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'Ignorado'], 'fornecedor' => ['ok', 'Fornecedor protegido'],
             'ja_bloqueado' => ['neutral', 'Já estava bloqueado'], 'erro' => ['warn', 'Não processada'], 'proprio' => ['ok', 'Servidor próprio'],
             'repetida' => ['neutral', 'Repetida']];
@@ -145,6 +172,7 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
             <nav class="tabs" aria-label="Estado">
                 <a class="tab<?= $aba === 'pendentes' ? ' is-active' : '' ?>" href="<?= h(url('denuncias')) ?>">Pendentes<?= $totalPendentes ? ' (' . $totalPendentes . ')' : '' ?></a>
                 <a class="tab<?= $aba === 'tratadas' ? ' is-active' : '' ?>" href="<?= h(url('denuncias', ['aba' => 'tratadas'])) ?>">Tratadas</a>
+                <a class="tab<?= $aba === 'queixas' ? ' is-active' : '' ?>" href="<?= h(url('denuncias', ['aba' => 'queixas'])) ?>">Queixas ao abuse</a>
             </nav>
         </header>
 
@@ -169,6 +197,12 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                         <?php foreach (array_filter(explode(',', (string)$g['dominios'])) as $dom): ?>
                             <div><dt>Domínio responsável</dt><dd class="mono small"><?= h($dom) ?><span class="muted"> · <?= (int)($porDominio[$dom] ?? 0) ?> <?= (int)($porDominio[$dom] ?? 0) === 1 ? 'denúncia' : 'denúncias' ?> em 30 dias</span></dd></div>
                         <?php endforeach; ?>
+                        <?php if ($queixasAtivas): $ab = rdap_em_cache((string)$g['ip']); ?>
+                            <div><dt>Abuse do operador</dt><dd class="mono small"><?= $ab === null ? '<span class="muted">por consultar (tarefa cron)</span>' : ($ab['abuse'] !== '' ? h($ab['abuse']) . '<span class="muted"> · ' . h($ab['nome'] !== '' ? $ab['nome'] : $ab['rede']) . '</span>' : '<span class="muted">o registo do IP não tem contacto de abuse</span>') ?></dd></div>
+                            <?php if (isset($queixaIp[$g['ip']])): $qq = $queixaIp[$g['ip']]; ?>
+                                <div><dt>Última queixa</dt><dd class="small"><?= h($rotQueixa[$qq['estado']][1] ?? $qq['estado']) ?> · <?= h(fmt_dt($qq['enviada_em'] ?: $qq['created_at'])) ?></dd></div>
+                            <?php endif; ?>
+                        <?php endif; ?>
                         <?php foreach ($ex as $x): ?>
                             <div><dt>Mensagem</dt><dd class="cell-wrap"><?= h($x['spam_subject'] !== '' ? $x['spam_subject'] : '(sem assunto)') ?><div class="muted small"><?= h($x['spam_from']) ?></div></dd></div>
                         <?php endforeach; ?>
@@ -184,6 +218,9 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <select name="expira"><?php foreach (expiry_options() as $k => $v): if ($k === 'data') continue; ?><option value="<?= h($k) ?>"<?= $k === '30d' ? ' selected' : '' ?>><?= h($v) ?></option><?php endforeach; ?></select>
                         </label>
                         <label class="check fim"><input type="checkbox" name="mesmo_assim" value="1"> <span>Bloquear mesmo assim<span class="muted small"> (ignora os avisos)</span></span></label>
+                        <?php if ($queixasAtivas): ?>
+                            <label class="check fim"><input type="checkbox" name="queixa" value="1" checked> <span>Enviar queixa ao abuse</span></label>
+                        <?php endif; ?>
                         <div class="form-actions fim">
                             <button class="btn btn-primary" type="submit" name="acao" value="bloquear"><?= icon('ban') ?>Bloquear</button>
                             <button class="btn btn-ghost" type="submit" name="acao" value="ignorar">Ignorar</button>
@@ -191,6 +228,28 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                     </form>
                 </article>
             <?php endforeach; ?>
+        <?php elseif ($aba === 'queixas'): ?>
+            <div class="table-wrap">
+                <?php if (!$listaQueixas): ?>
+                    <p class="empty pad">Ainda não há queixas<?= $queixasAtivas ? '' : ' (estão desligadas em Alertas)' ?>.</p>
+                <?php else: ?>
+                <table class="table">
+                    <thead><tr><th>Pedida</th><th>IP</th><th>Tipo</th><th>Destino</th><th>Estado</th><th>Detalhe</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($listaQueixas as $q): [$tom, $rot] = $rotQueixa[$q['estado']] ?? ['neutral', $q['estado']]; ?>
+                        <tr>
+                            <td class="nowrap"><?= h(fmt_dt($q['created_at'])) ?><div class="muted small"><?= h($q['pedida_por']) ?></div></td>
+                            <td class="mono"><?= h($q['ip']) ?></td>
+                            <td class="small"><?= $q['tipo'] === 'fornecedor' ? 'Fornecedor protegido<div class="muted">' . h(substr($q['chave'], 6)) . '</div>' : 'IP bloqueado' ?></td>
+                            <td class="mono small"><?= h($q['destino'] !== '' ? $q['destino'] : '—') ?></td>
+                            <td><span class="badge badge-<?= h($tom) ?>"><?= h($rot) ?></span><?= $q['enviada_em'] ? '<div class="muted small">' . h(fmt_dt($q['enviada_em'])) . '</div>' : '' ?></td>
+                            <td class="cell-wrap small"><?= h($q['detalhe']) ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <?php endif; ?>
+            </div>
         <?php else: ?>
             <div class="table-wrap">
                 <?php if (!$tratadas): ?>
@@ -206,7 +265,16 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <td class="small"><?= h($t['reporter']) ?></td>
                             <td class="cell-wrap small"><?= h($t['spam_subject']) ?></td>
                             <td><span class="badge badge-<?= h($tom) ?>"><?= h($rot) ?></span></td>
-                            <td class="cell-wrap small"><?= h($t['detail']) ?><?= $t['decided_by'] ? ' · ' . h($t['decided_by']) : '' ?></td>
+                            <td class="cell-wrap small"><?= h($t['detail']) ?><?= $t['decided_by'] ? ' · ' . h($t['decided_by']) : '' ?>
+                                <?php if (isset($queixaIp[$t['ip']]) && in_array($t['status'], ['bloqueado', 'fornecedor'], true)): $qq = $queixaIp[$t['ip']]; ?>
+                                    <div class="muted">Queixa: <?= h($rotQueixa[$qq['estado']][1] ?? $qq['estado']) ?><?= $qq['destino'] !== '' ? ' · ' . h($qq['destino']) : '' ?></div>
+                                <?php elseif ($queixasAtivas && $t['status'] === 'fornecedor' && $t['eml'] !== ''): ?>
+                                    <form method="post" action="<?= h(url('denuncias')) ?>" class="mt-8">
+                                        <?= csrf_field() ?><input type="hidden" name="acao" value="queixa"><input type="hidden" name="id" value="<?= (int)$t['id'] ?>">
+                                        <button class="btn btn-soft btn-sm" type="submit">Enviar queixa ao abuse</button>
+                                    </form>
+                                <?php endif; ?>
+                            </td>
                         </tr>
                     <?php endforeach; ?>
                     </tbody>
