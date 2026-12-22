@@ -1,7 +1,7 @@
 #!/usr/bin/env php
 <?php
 /*
- * DNSBL — agente SSL v1.4
+ * DNSBL — agente SSL v1.5
  * Instalado em /usr/local/lib/dnsbl/ssl-agente.php (root, 0700) pelo instalador do servidor.
  *
  * Executa, como root, as operações pedidas pelo backoffice:
@@ -22,7 +22,7 @@
  */
 declare(strict_types=1);
 
-const VERSAO_AGENTE = '1.4';
+const VERSAO_AGENTE = '1.5';
 const INSTALACAO    = '/etc/dnsbl-instalacao.conf';
 const CONF_SSL      = '/etc/dnsbl/ssl.json';
 const DIR_PROPRIO   = '/etc/dnsbl/ssl';
@@ -664,6 +664,10 @@ try {
     fwrite(STDERR, $e->getMessage() . "\n");
     exit(1);
 }
+
+// Com o bloqueio obtido, nenhuma operação está a decorrer: um em_curso.json que exista ficou de um agente
+// interrompido a meio (limite de tempo, reinício) e impediria o backoffice de fazer novos pedidos
+apagar_troca($I, 'em_curso.json');
 
 // Primeira utilização: aproveitar um certificado Let's Encrypt já existente
 if (!is_file(CONF_SSL)) {

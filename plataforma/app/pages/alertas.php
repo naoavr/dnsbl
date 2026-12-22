@@ -88,6 +88,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'queixas
         setting_set('queixas_repetir_dias', (string)$dias);
         log_history('definicoes_alteradas', 'queixas ao abuse', setting('queixas_ativas') === '1' ? "ativas (máx. {$max}/dia, 1 a cada {$dias} dias)" : 'desligadas');
         flash('success', 'Queixas ao abuse: configuração guardada.');
+        if (setting('queixas_ativas') === '1' && !queixas_smtp_ok()) {
+            flash('warn', 'Falta o servidor SMTP ou o remetente: sem eles, nenhuma queixa é enviada.');
+        }
     }
     redirect(url('alertas'));
 }

@@ -20,6 +20,11 @@ defined('APP_ROOT') || exit;
 const SMTP_PRAZO        = 25;   // segundos, no total, para enviar um email
 const ALERTAS_PAUSA     = 900;  // depois de uma falha, não tenta enviar durante 15 minutos
 
+/** O servidor de email recusou o destinatário ou a mensagem (código = resposta SMTP); a ligação e a autenticação estão bem. */
+class SmtpRecusado extends RuntimeException
+{
+}
+
 function alertas_destinatarios(): array
 {
     $out = [];
@@ -113,14 +118,17 @@ function smtp_enviar(array $para, string $assunto, string $texto, array $opc = [
         }
         return $r;
     };
-    $cmd = function (?string $c, array $ok, string $mostrar = '') use ($s, $ler, $resta): string {
+    $cmd = function (?string $c, array $ok, string $mostrar = '', bool $recusavel = false) use ($s, $ler, $resta): string {
         if ($c !== null) {
             $resta();
             fwrite($s, $c . "\r\n");
         }
         $r = $ler();
         if (!in_array((int)substr($r, 0, 3), $ok, true)) {
-            throw new RuntimeException('O servidor SMTP recusou ' . ($mostrar !== '' ? $mostrar : ($c ?? 'a ligação')) . ': ' . trim($r ?: 'sem resposta'));
+            $erro = 'O servidor SMTP recusou ' . ($mostrar !== '' ? $mostrar : ($c ?? 'a ligação')) . ': ' . trim($r ?: 'sem resposta');
+            $cod  = (int)substr($r, 0, 3);
+            // 421: o servidor vai fechar a ligação (não é uma recusa deste destinatário)
+            throw $recusavel && $cod >= 400 && $cod !== 421 ? new SmtpRecusado($erro, $cod) : new RuntimeException($erro);
         }
         return $r;
     };
@@ -154,9 +162,9 @@ function smtp_enviar(array $para, string $assunto, string $texto, array $opc = [
         }
         $cmd('MAIL FROM:<' . $de . '>', [250]);
         foreach ($para as $p) {
-            $cmd('RCPT TO:<' . $p . '>', [250, 251]);
+            $cmd('RCPT TO:<' . $p . '>', [250, 251], '', true);
         }
-        $cmd('DATA', [354]);
+        $cmd('DATA', [354], '', true);
         $dominio = substr(strrchr($de, '@'), 1);
         $cab = 'From: DNSBL <' . $de . ">\r\n"
              . 'To: ' . implode(', ', $para) . "\r\n"
@@ -199,7 +207,7 @@ function smtp_enviar(array $para, string $assunto, string $texto, array $opc = [
         $msg = preg_replace('/(^|\r\n)\./', '$1..', $msg);
         $resta();
         fwrite($s, $msg . ".\r\n");
-        $cmd(null, [250], 'a mensagem');
+        $cmd(null, [250], 'a mensagem', true);
         @fwrite($s, "QUIT\r\n");
     } finally {
         fclose($s);

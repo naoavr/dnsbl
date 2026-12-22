@@ -575,8 +575,29 @@ function den_emails_limpar(): int
     return $n;
 }
 
-/** Lê a caixa de denúncias. Sem $forcar, respeita o intervalo de 5 minutos. */
+/**
+ * Lê a caixa de denúncias. Sem $forcar, respeita o intervalo de 5 minutos.
+ * Um bloqueio próprio impede que «Ler a caixa» e a tarefa cron tratem as mesmas mensagens ao mesmo tempo.
+ */
 function den_processar(bool $forcar = false): array
+{
+    if (setting('den_ativa') !== '1') {
+        return ['lidas' => 0, 'denuncias' => 0, 'erro' => ''];
+    }
+    $lock = @fopen(APP_ROOT . '/data/.denuncias.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        return ['lidas' => 0, 'denuncias' => 0, 'erro' => $forcar ? 'A caixa já está a ser lida. Aguarde um minuto e recarregue a página.' : ''];
+    }
+    try {
+        settings_all(true); // a leitura anterior pode ter acabado agora: usa os identificadores que ela gravou
+        return den_processar_caixa($forcar);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+function den_processar_caixa(bool $forcar): array
 {
     $res = ['lidas' => 0, 'denuncias' => 0, 'erro' => ''];
     if (setting('den_ativa') !== '1') {

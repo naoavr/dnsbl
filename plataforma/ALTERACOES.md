@@ -1,5 +1,30 @@
 # DNSBL — Alterações
 
+## v2.14
+
+Correção dos erros encontrados na revisão da v2.13.
+
+**Queixas ao abuse**
+- Uma falha do servidor de email ou do RDAP volta a tentar ao fim de 5 minutos, 30 minutos, 2 horas, 6 horas e 24 horas (antes desistia ao fim de 5 minutos). As que não foram enviadas têm o botão «Tentar de novo».
+- Um destinatário recusado pelo servidor de email já não para as queixas seguintes.
+- Com as queixas desligadas, as que estão na fila ficam à espera. Um aviso no separador diz quando estão desligadas ou falta o servidor de email.
+- Nos fornecedores protegidos, o estado e o botão são por conta, e não por IP. Sem remetente legível, contam por IP.
+- RDAP: menos pedidos. Uma rede sem contacto é consultada uma vez por dia, e um IP que falhou espera 1 hora. As consultas já não atrasam a geração da zona.
+
+**Denúncias e entradas**
+- Uma denúncia de um IP entretanto bloqueado por outra entrada (por exemplo, a rede /24) passa a «Já estava bloqueado», e a queixa pode ser enviada.
+- Um IP retirado a pedido de dentro de uma rede bloqueada volta a poder ser bloqueado: a exceção é retirada, como a página já dizia.
+- «Ler a caixa» e a tarefa cron já não tratam as mensagens ao mesmo tempo.
+- «Bloquear por domínio» mostra as redes que ficaram por bloquear.
+- Editar o motivo de uma entrada expirada já não regista outra vez «Entrada expirada».
+
+**Servidores DNS**
+- Um servidor parado já não alterna entre «A propagar» e «Desatualizado», com emails de problema e recuperação a cada 11 minutos.
+- Um servidor com problemas que deixa de responder já não é dado como recuperado.
+
+**Certificado SSL** (agente 1.5, instalador 2.21)
+- Uma operação interrompida a meio já não bloqueia as seguintes.
+
 ## v2.13
 
 **Queixas ao abuse do operador.** Quando um IP é bloqueado a partir de uma denúncia, a plataforma envia uma queixa ao contacto de abuse do operador da rede, com o email da denúncia em anexo, tal como o cliente o enviou (é a prova).

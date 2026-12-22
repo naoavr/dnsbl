@@ -136,6 +136,13 @@ function entries_add(PDO $db, array $items, $confirm): array
         $inside = find_protected_inside($db, $r);
         $pvDentro = fornecedores_dentro($db, $r);
         if ($c = find_covering_active($db, $r, 0, $expires)) {
+            if ($p) {
+                // Exceção de um pedido de remoção dentro de uma rede bloqueada: basta retirá-la para voltar a ser bloqueado
+                zone_mark_dirty();
+                excecoes_remocao_retirar($db, $r, "voltou a ser bloqueado (rede {$c['cidr']})");
+                $out['added'][] = $r['cidr'];
+                continue;
+            }
             $out['errors'][] = "«{$r['cidr']}» já está bloqueado pela entrada {$c['cidr']}" . ($c['expires_at'] ? ' (até ' . fmt_dt($c['expires_at']) . ')' : '') . '.';
             continue;
         }

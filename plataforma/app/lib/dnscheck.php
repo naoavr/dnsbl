@@ -165,10 +165,18 @@ function dns_status_gravidade(string $st): int
     return ['ok' => 0, 'propagar' => 1, 'sem_versao' => 2, 'desatualizado' => 3, 'erro' => 4][$st] ?? 4;
 }
 
-/** Verifica um IP de um servidor de nomes: serve a zona e com que versão. */
-function dns_verificar_ip(string $ip, string $zone, int $built, bool $recent, string $host, array $atrasadoAntes): array
+/**
+ * Verifica um IP de um servidor de nomes: serve a zona e com que versão.
+ * $antes: ['desde' => hora, 'versao' => n] se na verificação anterior este IP estava atrasado, ou null.
+ * O início do atraso mantém-se enquanto o servidor não avançar de versão, também se deixar de responder:
+ * sem isso, um servidor parado alternava entre «A propagar» e «Desatualizado» (e os alertas também).
+ */
+function dns_verificar_ip(string $ip, string $zone, int $built, bool $recent, ?array $antes): array
 {
     $out = ['ip' => $ip, 'status' => 'erro', 'detail' => '', 'version' => null];
+    if ($antes) {
+        $out += ['atrasado_desde' => $antes['desde'], 'atrasado_versao' => $antes['versao']];
+    }
     $a = dns_query_tentativas($ip, '2.0.0.127.' . $zone, DNS_TYPE_A);
     if (!$a['ok']) {
         $out['detail'] = "Não responde em {$ip} (UDP 53, " . DNS_TENTATIVAS . ' tentativas): ' . $a['error'] . '.';
@@ -190,19 +198,24 @@ function dns_verificar_ip(string $ip, string $zone, int $built, bool $recent, st
         $out['status'] = 'sem_versao';
         $out['detail'] = 'Serve a zona, mas sem registo de versão (zona gerada antes da v1.2 ou sincronização parada).';
     } elseif ($version >= $built) {
+        unset($out['atrasado_desde'], $out['atrasado_versao']);
         $out['status'] = 'ok';
         $out['detail'] = $version > $built
             ? "Atualizado (tem a versão {$version}, superior à da base de dados, {$built}: base de dados reposta de uma cópia? A zona vai ser gerada de novo)."
             : 'Atualizado.';
-    } elseif ($recent && (time() - (int)($atrasadoAntes[$host] ?? time())) < DNS_PROPAGATION_GRACE * 2) {
+    } else {
+        $desde = $antes && $version <= $antes['versao'] ? $antes['desde'] : time(); // avançou de versão: está a sincronizar
+        $out['atrasado_desde']  = $desde;
+        $out['atrasado_versao'] = $version;
         // «A propagar» só durante 10 minutos seguidos: com a zona a ser gerada sem parar,
         // um servidor parado deixava de passar a «Desatualizado»
-        $out['status'] = 'propagar';
-        $out['detail'] = 'Ainda com a versão ' . $version . '; a atualização foi gerada há menos de 5 minutos.';
-        $out['atrasado_desde'] = (int)($atrasadoAntes[$host] ?? time());
-    } else {
-        $out['status'] = 'desatualizado';
-        $out['detail'] = 'Continua com a versão ' . $version . ' (atual: ' . $built . '). Verifique a sincronização.';
+        if ($recent && time() - $desde < DNS_PROPAGATION_GRACE * 2) {
+            $out['status'] = 'propagar';
+            $out['detail'] = 'Ainda com a versão ' . $version . '; a atualização foi gerada há menos de 5 minutos.';
+        } else {
+            $out['status'] = 'desatualizado';
+            $out['detail'] = 'Continua com a versão ' . $version . ' (atual: ' . $built . '). Verifique a sincronização.';
+        }
     }
     return $out;
 }
@@ -216,8 +229,10 @@ function dns_health_check(?array $prev = null): array
         if (!empty($s['ip'])) {
             $ipAntes[$s['host']] = $s['ip'];
         }
-        if (!empty($s['atrasado_desde'])) {
-            $atrasadoAntes[$s['host']] = (int)$s['atrasado_desde'];
+        foreach ($s['ips'] ?? [] as $x) {
+            if (!empty($x['atrasado_desde']) && isset($x['atrasado_versao'])) {
+                $atrasadoAntes[$s['host'] . '|' . $x['ip']] = ['desde' => (int)$x['atrasado_desde'], 'versao' => (int)$x['atrasado_versao']];
+            }
         }
     }
     settings_all(true);
@@ -258,7 +273,7 @@ function dns_health_check(?array $prev = null): array
             $principais = $ips ?: $ips6;
             $pior = null;
             foreach (array_merge($ips, $ips6) as $ip) {
-                $r = dns_verificar_ip($ip, $zone, $built, $recent, $host, $atrasadoAntes);
+                $r = dns_verificar_ip($ip, $zone, $built, $recent, $atrasadoAntes[$host . '|' . $ip] ?? null);
                 $r['informativo'] = $ips && strpos($ip, ':') !== false;
                 $srv['ips'][] = $r;
                 if (!in_array($ip, $principais, true)) {
@@ -271,9 +286,6 @@ function dns_health_check(?array $prev = null): array
             $srv['status']  = $pior['status'];
             $srv['detail']  = (count($principais) > 1 ? "{$pior['ip']}: " : '') . $pior['detail'];
             $srv['version'] = $pior['version'];
-            if (!empty($pior['atrasado_desde'])) {
-                $srv['atrasado_desde'] = $pior['atrasado_desde'];
-            }
             foreach ($srv['ips'] as $r) {
                 if ($r['informativo'] && $r['status'] !== 'ok') {
                     $srv['detail'] .= " IPv6 {$r['ip']}: {$r['detail']} (só informativo: pode faltar IPv6 no servidor da plataforma).";
@@ -303,7 +315,8 @@ function dns_health_run(): array
         // Falha (sem resposta, nome que não resolve, …): só conta à 3.ª verificação seguida
         if ($s['status'] === 'erro') {
             $s['falhas'] = ($prevFalhas[$s['host']] ?? 0) + 1;
-            if ($s['falhas'] < DNS_FALHAS_ALERTA && ($prevStatus[$s['host']] ?? '') !== 'erro') {
+            // Um servidor que já tinha problemas não passa por «Instável» (daria um falso «recuperado»)
+            if ($s['falhas'] < DNS_FALHAS_ALERTA && !dns_status_is_problem($prevStatus[$s['host']] ?? '')) {
                 $s['status'] = 'instavel';
                 $s['detail'] = "Falhou {$s['falhas']} de " . DNS_FALHAS_ALERTA . ' verificações seguidas: ' . $s['detail'];
             }

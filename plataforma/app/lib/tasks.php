@@ -152,14 +152,11 @@ function run_periodic_tasks(bool $force = false): array
         if (PHP_SAPI === 'cli') {
             try {
                 den_ptr_preencher(); // nomes reversos (as páginas não fazem consultas DNS ao abrir)
-                if (setting('queixas_ativas') === '1') {
-                    rdap_preencher(); // contactos de abuse, para mostrar nas Denúncias
-                }
                 if ((int)date('i') === 7) {
                     den_emails_limpar(); // uma vez por hora: emails de denúncia com mais de 180 dias
                 }
             } catch (Throwable $e) {
-                $out['messages'][] = 'Erro nos nomes reversos ou contactos de abuse: ' . $e->getMessage();
+                $out['messages'][] = 'Erro nos nomes reversos ou na limpeza dos emails de denúncia: ' . $e->getMessage();
             }
             $d = den_processar();
             if ($d['lidas'] || $d['erro'] !== '') {
@@ -190,6 +187,9 @@ function run_periodic_tasks(bool $force = false): array
         // Queixas ao abuse dos operadores (fila, com limites; bloqueio próprio)
         try {
             $q = queixas_processar();
+            if (setting('queixas_ativas') === '1') {
+                rdap_preencher(); // contactos de abuse, para mostrar nas Denúncias (fora do bloqueio: não atrasa a zona)
+            }
             if ($q['enviadas']) {
                 $out['messages'][] = "Queixas ao abuse enviadas: {$q['enviadas']}.";
             }

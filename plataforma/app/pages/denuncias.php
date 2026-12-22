@@ -82,6 +82,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect(url('denuncias', ['aba' => 'tratadas']));
     }
 
+    if ($acao === 'queixa_repetir') {
+        $m = setting('queixas_ativas') === '1' ? queixa_repetir((int)($_POST['id'] ?? 0)) : 'as queixas estão desligadas em Alertas.';
+        flash($m === '' ? 'success' : 'warn', $m === '' ? 'Queixa posta de novo na fila: será enviada pela tarefa cron.' : 'Queixa não repetida: ' . $m);
+        redirect(url('denuncias', ['aba' => 'queixas']));
+    }
+
     if ($acao === 'bloquear' || $acao === 'ignorar') {
         $ip = (string)($_POST['ip'] ?? '');
         $st = $db->prepare("SELECT id FROM reports WHERE ip = ? AND status = 'pendente'");
@@ -99,18 +105,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash('error', 'Não foi bloqueado: ' . ($expErr ?: 'expiração inválida.'));
                 redirect(url('denuncias'));
             }
-            // Os avisos (nome reverso de fornecedor, redes protegidas, …) só são ignorados com «Bloquear mesmo assim»
-            $mesmoAssim = !empty($_POST['mesmo_assim']);
-            $res = entries_add($db, [['token' => $ip, 'motivo' => $motivo !== '' ? mb_substr($motivo, 0, 200) : 'Spam denunciado', 'expira' => $exp,
-                'origem' => 'denuncia:' . $ids[0], 'forcar_fornecedor' => $mesmoAssim]], $mesmoAssim);
-            if (!$res['added']) {
-                $msg = $res['errors'] ?: $res['warnings'];
-                flash($res['errors'] ? 'error' : 'warn', 'Não foi bloqueado: ' . implode(' ', $msg)
-                    . ($mesmoAssim ? '' : ' Se tem a certeza, marque «Bloquear mesmo assim» e repita.'));
-                redirect(url('denuncias'));
+            // Já bloqueado entretanto por outra entrada (ex.: a rede /24) que dura pelo menos o mesmo: a denúncia
+            // fica tratada como «Já estava bloqueado», e a queixa pode seguir na mesma
+            $r = ip_parse($ip);
+            $coberto = $r && !find_protected_containing($db, $r) && !fornecedor_que_contem($db, $r) ? find_covering_active($db, $r, 0, $exp) : null;
+            if (!$coberto) {
+                // Os avisos (nome reverso de fornecedor, redes protegidas, …) só são ignorados com «Bloquear mesmo assim»
+                $mesmoAssim = !empty($_POST['mesmo_assim']);
+                $res = entries_add($db, [['token' => $ip, 'motivo' => $motivo !== '' ? mb_substr($motivo, 0, 200) : 'Spam denunciado', 'expira' => $exp,
+                    'origem' => 'denuncia:' . $ids[0], 'forcar_fornecedor' => $mesmoAssim]], $mesmoAssim);
+                if (!$res['added']) {
+                    $msg = $res['errors'] ?: $res['warnings'];
+                    flash($res['errors'] ? 'error' : 'warn', 'Não foi bloqueado: ' . implode(' ', $msg)
+                        . ($mesmoAssim ? '' : ' Se tem a certeza, marque «Bloquear mesmo assim» e repita.'));
+                    redirect(url('denuncias'));
+                }
+                zone_write_flash();
             }
-            zone_write_flash();
-            $novo = 'bloqueado';
+            $novo = $coberto ? 'ja_bloqueado' : 'bloqueado';
             $notaQueixa = '';
             if (setting('queixas_ativas') === '1' && !empty($_POST['queixa'])) {
                 // A queixa leva o email da denúncia mais recente deste IP
@@ -120,7 +132,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $m = $rep ? queixa_pedir($rep, 'bloqueio', username()) : 'nenhuma destas denúncias tem o email guardado (recebidas antes da v2.13).';
                 $notaQueixa = $m === '' ? ' A queixa ao abuse do operador foi posta na fila (enviada pela tarefa cron).' : ' Queixa não enviada: ' . $m;
             }
-            flash('success', "{$ip} bloqueado (" . count($ids) . ' ' . (count($ids) === 1 ? 'denúncia' : 'denúncias') . ').' . $notaQueixa);
+            flash('success', $ip . ($coberto ? " já estava bloqueado pela entrada {$coberto['cidr']}" : ' bloqueado') . ' (' . count($ids) . ' ' . (count($ids) === 1 ? 'denúncia' : 'denúncias') . ').' . $notaQueixa);
         } else {
             $novo = 'ignorado';
             flash('success', "Denúncias de {$ip} ignoradas.");
@@ -129,7 +141,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         foreach ($ids as $id) {
             $up->execute([$novo, now(), username(), $id]);
         }
-        log_history('denuncia_decidida', $ip, ($novo === 'bloqueado' ? 'Bloqueado' : 'Ignorado') . ' (' . count($ids) . ' denúncias)');
+        log_history('denuncia_decidida', $ip, (['bloqueado' => 'Bloqueado', 'ja_bloqueado' => 'Já estava bloqueado'][$novo] ?? 'Ignorado') . ' (' . count($ids) . ' denúncias)');
         redirect(url('denuncias'));
     }
 }
@@ -148,7 +160,9 @@ foreach ($stD as $row) {
 $assuntos = $db->prepare("SELECT spam_subject, spam_from FROM reports WHERE ip = ? AND status = 'pendente' ORDER BY id DESC LIMIT 3");
 $tratadas = $db->query("SELECT * FROM reports WHERE status <> 'pendente' ORDER BY id DESC LIMIT 100")->fetchAll();
 $queixasAtivas = setting('queixas_ativas') === '1';
-$queixaIp = queixas_por_ip(array_merge(array_column($grupos, 'ip'), array_column($tratadas, 'ip')));
+// Queixas: por IP nos bloqueados, por conta nos fornecedores (o mesmo IP do Gmail serve muitas contas)
+$chaveQueixa = fn (array $t): string => queixa_chave($t, $t['status'] === 'fornecedor' ? 'fornecedor' : 'bloqueio');
+$queixasFeitas = queixas_por_chave(array_merge(array_map(fn ($g) => 'ip:' . $g['ip'], $grupos), array_map($chaveQueixa, $tratadas)));
 $listaQueixas = $aba === 'queixas' ? $db->query('SELECT * FROM queixas ORDER BY id DESC LIMIT 100')->fetchAll() : [];
 $rotQueixa = ['pendente' => ['warn', 'Na fila'], 'enviada' => ['ok', 'Enviada'], 'ignorada' => ['neutral', 'Repetida'], 'erro' => ['danger', 'Não enviada']];
 $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'Ignorado'], 'fornecedor' => ['ok', 'Fornecedor protegido'],
@@ -199,7 +213,7 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                         <?php endforeach; ?>
                         <?php if ($queixasAtivas): $ab = rdap_em_cache((string)$g['ip']); ?>
                             <div><dt>Abuse do operador</dt><dd class="mono small"><?= $ab === null ? '<span class="muted">por consultar (tarefa cron)</span>' : ($ab['abuse'] !== '' ? h($ab['abuse']) . '<span class="muted"> · ' . h($ab['nome'] !== '' ? $ab['nome'] : $ab['rede']) . '</span>' : '<span class="muted">o registo do IP não tem contacto de abuse</span>') ?></dd></div>
-                            <?php if (isset($queixaIp[$g['ip']])): $qq = $queixaIp[$g['ip']]; ?>
+                            <?php if ($qq = $queixasFeitas['ip:' . $g['ip']] ?? null): ?>
                                 <div><dt>Última queixa</dt><dd class="small"><?= h($rotQueixa[$qq['estado']][1] ?? $qq['estado']) ?> · <?= h(fmt_dt($qq['enviada_em'] ?: $qq['created_at'])) ?></dd></div>
                             <?php endif; ?>
                         <?php endif; ?>
@@ -229,6 +243,12 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                 </article>
             <?php endforeach; ?>
         <?php elseif ($aba === 'queixas'): ?>
+            <?php $naFila = (int)$db->query("SELECT COUNT(*) FROM queixas WHERE estado = 'pendente'")->fetchColumn(); ?>
+            <?php if ($naFila && !$queixasAtivas): ?>
+                <p class="note note-warn">As queixas estão desligadas em <a href="<?= h(url('alertas')) ?>">Alertas</a>: as que estão na fila (<?= $naFila ?>) só são enviadas quando as ligar.</p>
+            <?php elseif ($queixasAtivas && !queixas_smtp_ok()): ?>
+                <p class="note note-warn">Falta o servidor SMTP ou o remetente em <a href="<?= h(url('alertas')) ?>">Alertas</a>: sem eles, nenhuma queixa é enviada.</p>
+            <?php endif; ?>
             <div class="table-wrap">
                 <?php if (!$listaQueixas): ?>
                     <p class="empty pad">Ainda não há queixas<?= $queixasAtivas ? '' : ' (estão desligadas em Alertas)' ?>.</p>
@@ -243,7 +263,14 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <td class="small"><?= $q['tipo'] === 'fornecedor' ? 'Fornecedor protegido<div class="muted">' . h(substr($q['chave'], 6)) . '</div>' : 'IP bloqueado' ?></td>
                             <td class="mono small"><?= h($q['destino'] !== '' ? $q['destino'] : '—') ?></td>
                             <td><span class="badge badge-<?= h($tom) ?>"><?= h($rot) ?></span><?= $q['enviada_em'] ? '<div class="muted small">' . h(fmt_dt($q['enviada_em'])) . '</div>' : '' ?></td>
-                            <td class="cell-wrap small"><?= h($q['detalhe']) ?></td>
+                            <td class="cell-wrap small"><?= h($q['detalhe']) ?>
+                                <?php if ($queixasAtivas && $q['estado'] === 'erro'): ?>
+                                    <form method="post" action="<?= h(url('denuncias')) ?>" class="mt-8">
+                                        <?= csrf_field() ?><input type="hidden" name="acao" value="queixa_repetir"><input type="hidden" name="id" value="<?= (int)$q['id'] ?>">
+                                        <button class="btn btn-soft btn-sm" type="submit">Tentar de novo</button>
+                                    </form>
+                                <?php endif; ?>
+                            </td>
                         </tr>
                     <?php endforeach; ?>
                     </tbody>
@@ -266,9 +293,11 @@ $rotulos = ['bloqueado' => ['danger', 'Bloqueado'], 'ignorado' => ['neutral', 'I
                             <td class="cell-wrap small"><?= h($t['spam_subject']) ?></td>
                             <td><span class="badge badge-<?= h($tom) ?>"><?= h($rot) ?></span></td>
                             <td class="cell-wrap small"><?= h($t['detail']) ?><?= $t['decided_by'] ? ' · ' . h($t['decided_by']) : '' ?>
-                                <?php if (isset($queixaIp[$t['ip']]) && in_array($t['status'], ['bloqueado', 'fornecedor'], true)): $qq = $queixaIp[$t['ip']]; ?>
+                                <?php $qq = $queixasFeitas[$chaveQueixa($t)] ?? null; ?>
+                                <?php if ($qq && in_array($t['status'], ['bloqueado', 'ja_bloqueado', 'fornecedor'], true)): ?>
                                     <div class="muted">Queixa: <?= h($rotQueixa[$qq['estado']][1] ?? $qq['estado']) ?><?= $qq['destino'] !== '' ? ' · ' . h($qq['destino']) : '' ?></div>
-                                <?php elseif ($queixasAtivas && $t['status'] === 'fornecedor' && $t['eml'] !== ''): ?>
+                                <?php endif; ?>
+                                <?php if ($queixasAtivas && $t['status'] === 'fornecedor' && $t['eml'] !== '' && queixa_pode_pedir($qq)): ?>
                                     <form method="post" action="<?= h(url('denuncias')) ?>" class="mt-8">
                                         <?= csrf_field() ?><input type="hidden" name="acao" value="queixa"><input type="hidden" name="id" value="<?= (int)$t['id'] ?>">
                                         <button class="btn btn-soft btn-sm" type="submit">Enviar queixa ao abuse</button>

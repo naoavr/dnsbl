@@ -15,6 +15,9 @@ defined('APP_ROOT') || exit;
  *   data/ssl/upload/       certificado próprio a instalar (apagado pelo agente)
  */
 
+/** Uma operação em curso há mais tempo do que isto morreu (o systemd termina o agente ao fim de 15 minutos). */
+const SSL_CURSO_MAX = 1200;
+
 function ssl_dir(string $sub = ''): string
 {
     $d = APP_ROOT . '/data/ssl' . ($sub !== '' ? '/' . $sub : '');
@@ -41,6 +44,10 @@ function ssl_pedido_pendente(): ?int
     foreach (['pedido.json', 'em_curso.json'] as $n) {
         $f = ssl_dir() . '/' . $n;
         if (is_file($f)) {
+            if ($n === 'em_curso.json' && filemtime($f) < time() - SSL_CURSO_MAX) {
+                @unlink($f); // o agente foi interrompido a meio e não o apagou: não bloqueia as operações seguintes
+                continue;
+            }
             return max(0, time() - (int)filemtime($f));
         }
     }

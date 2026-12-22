@@ -46,8 +46,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['acao'] ?? '') === 'guardar
         }
         if ($changes) {
             zone_mark_dirty();
-            $db->prepare('UPDATE entries SET reason = ?, expires_at = ?, expired_logged = 0, updated_at = ? WHERE id = ?')
-               ->execute([$form['motivo'], $expires, now(), $id]);
+            $db->prepare('UPDATE entries SET reason = ?, expires_at = ?, expired_logged = CASE WHEN ? THEN 0 ELSE expired_logged END, updated_at = ? WHERE id = ?')
+               ->execute([$form['motivo'], $expires, $expires !== $e['expires_at'] ? 1 : 0, now(), $id]);
             log_history('entrada_editada', $e['cidr'], implode('; ', $changes));
             zone_write_flash();
             flash('success', "{$e['cidr']} foi atualizado.");

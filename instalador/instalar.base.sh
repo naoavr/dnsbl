@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install.sh — instalador do servidor DNSBL (v2.20)
+# install.sh — instalador do servidor DNSBL (v2.21)
 # Instala TUDO numa só VM/container: o site de gestão (backoffice) e o
 # servidor DNS da lista (rbldnsd), ambos no mesmo nome, ex.: dnsbl.3rhost.pt
 #
@@ -28,7 +28,7 @@
 # =============================================================================
 set -u
 
-VERSAO="2.20"
+VERSAO="2.21"
 DOMINIO=""
 NS_NOME=""
 IP_PUBLICO=""

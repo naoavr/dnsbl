@@ -31,7 +31,7 @@ function db(): PDO
  * mudar (tabelas, colunas, índices ou definições novas): as migrações só correm quando a base de dados
  * está numa versão anterior, e correm uma só vez, dentro de uma transação exclusiva.
  */
-const DB_ESQUEMA = 3; // 2: v2.11 (providers.ptr_suffix, índices); 3: v2.13 (queixas ao abuse)
+const DB_ESQUEMA = 4; // 2: v2.11 (providers.ptr_suffix, índices); 3: v2.13 (queixas ao abuse); 4: v2.14 (queixas.proxima_em)
 
 function db_migrate(PDO $pdo): void
 {
@@ -264,6 +264,11 @@ function db_migrar_esquema(PDO $pdo): void
             pedida_por  TEXT NOT NULL DEFAULT ''
         )
     ");
+    // v2.14: hora da tentativa seguinte, depois de uma falha
+    $colsX = array_column($pdo->query('PRAGMA table_info(queixas)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('proxima_em', $colsX, true)) {
+        $pdo->exec('ALTER TABLE queixas ADD COLUMN proxima_em TEXT');
+    }
     $pdo->exec('CREATE INDEX IF NOT EXISTS idx_queixas_estado ON queixas (estado, id)');
     $pdo->exec('CREATE INDEX IF NOT EXISTS idx_queixas_chave ON queixas (chave, estado, enviada_em)');
     $pdo->exec("

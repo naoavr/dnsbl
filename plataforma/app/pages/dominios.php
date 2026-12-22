@@ -39,8 +39,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 zone_write_flash();
             }
             log_history('dominio_bloqueado', $dominio, count($res['added']) . ' entradas: ' . implode(', ', array_slice($res['added'], 0, 10)) . (count($res['added']) > 10 ? '…' : ''));
-            flash($res['added'] ? 'success' : 'warn', count($res['added']) . " entradas bloqueadas para {$dominio}."
-                . ($res['errors'] ? ' Recusadas: ' . implode(' ', array_slice($res['errors'], 0, 3)) : ''));
+            flash($res['added'] && !$res['pending'] ? 'success' : 'warn', count($res['added']) . " entradas bloqueadas para {$dominio}."
+                . ($res['errors'] ? ' Recusadas: ' . implode(' ', array_slice($res['errors'], 0, 3)) : '')
+                . ($res['pending'] ? ' Ficaram por bloquear ' . count($res['pending']) . ': ' . implode(' ', array_slice($res['warnings'], 0, 3)) : ''));
         } catch (Throwable $e) {
             flash('error', $e->getMessage());
             redirect(url('dominios', ['alvo' => $dominio]));
